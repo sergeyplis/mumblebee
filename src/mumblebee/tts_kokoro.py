@@ -827,9 +827,9 @@ def parse_args(argv: list[str] | None = None, prog: str | None = None):
     parser.add_argument("--lang", default="a", help="Kokoro language code (default: a = American English)")
     parser.add_argument(
         "--backend",
-        choices=("auto", "hip-native", "hybrid", "onnx", "rocm", "gpu", "pytorch"),
+        choices=("auto", "roccoro", "hip-native", "hybrid", "onnx", "rocm", "gpu", "pytorch"),
         default="auto",
-        help="inference backend: auto (hip-native when available, else onnx CPU when llama-server is running, hybrid otherwise), hip-native, hybrid, onnx, rocm/gpu, pytorch",
+        help="inference backend: auto (roccoro/hip-native when available, else onnx CPU when llama-server is running, hybrid otherwise), roccoro/hip-native, hybrid, onnx, rocm/gpu, pytorch",
     )
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto", help="device override")
     parser.add_argument("--by-chapter", action="store_true", help="output one Opus file per <<<CHAPTER: ...>>> section (auto-enabled when markers exist)")
@@ -872,12 +872,14 @@ def parse_args(argv: list[str] | None = None, prog: str | None = None):
 def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     args = parse_args(argv=argv, prog=prog)
     backend = args.backend
+    if backend == "roccoro":
+        backend = "hip-native"
     if backend == "auto" and args.device != "cpu" and hip_native_available():
         backend = "hip-native"
 
     t_init0 = time.perf_counter()
     if backend == "hip-native":
-        print(f"Initializing Kokoro [backend=hip-native, voice={args.voice}]...")
+        print(f"Initializing Kokoro [backend=hip-native (roccoro), voice={args.voice}]...")
         try:
             engine = HipNativeKokoroEngine(
                 voice=args.voice,

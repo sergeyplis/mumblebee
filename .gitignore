@@ -13,9 +13,6 @@ build/
 *.gguf
 *.khip
 *.o
-native/kokoro_hip/kokoro_hip_cli
-native/kokoro_hip/kokoro_bench_hip
-native/kokoro_hip/verify_fixture
 .*_prep_cache/
 *_tts_ready.txt
 *_prep_report.txt

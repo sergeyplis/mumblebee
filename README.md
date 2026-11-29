@@ -33,7 +33,7 @@ Meanwhile, cloud audiobook/TTS services are expensive, upload your personal libr
   - Compact Vorbis-tagged `.opus` chapters (`~13–14 MB/hour`) plus automatic `cover.png` lookup.
 - **Fast & 100% local**:
   - Two-tier local LLM cleaning (4-slot `Qwen3-4B` with lossless prompt-lookup `ngram-simple` speculative decoding + PDF prose pre-unwrapping + Tier-2 validator escalation) cleans a 66k-word EPUB in **~3.3 min** (**400–435 tok/s**) and an 86k-word 1980s OCR PDF in **~5.5 min** (**~300 tok/s**, **2.7×–4.0× faster** than baseline).
-  - **Native HIP Kokoro-82M (`--backend hip-native`)** on AMD ROCm / Strix Halo (`gfx1151`) synthesizes at **~245× real-time** (**~219× RT end-to-end**, **2m 27s** for a 9-hour audiobook including G2P + `cl=10` Opus encoding) using only **~831 MB GTT** and **zero `torch`/`onnxruntime`/`transformers`** at inference time — coexisting safely alongside a resident 85 GB `llama-server`.
+  - **Native HIP Kokoro-82M via [roccoro](https://github.com/sergeyplis/roccoro) (`--backend roccoro` / `--backend hip-native`)** on AMD ROCm / Strix Halo (`gfx1151`) synthesizes at **~245× real-time** (**~219–223× RT end-to-end**, **~2m 14s–2m 27s** for an 8–9h audiobook including G2P + `cl=10` Opus encoding) using only **~831 MB GTT** and **zero `torch`/`onnxruntime`/`transformers`** at inference time — coexisting safely alongside a resident 85 GB `llama-server`.
   - Parallel CPU ONNX Runtime TTS runs at **31–35× real-time** (Kokoro-82M) or **~1,150× real-time** (`tiny-voca`) using **0 MB GPU memory** (or **~40.5× RT** in Hybrid CPU+GPU mode).
 - **No vendor lock-in**: Works with any local OpenAI-compatible LLM endpoint (`llama-server`, Ollama, vLLM, LM Studio).
 
@@ -85,10 +85,10 @@ cd mumblebee
 # With Kokoro-82M TTS (ONNX/PyTorch):
 pip install -e ".[kokoro]"
 
-# Or lightweight torch-free install for native AMD ROCm/HIP Kokoro-82M (~245x RT):
-pip install -e ".[kokoro-hip]"
-make -C native/kokoro_hip ARCH=gfx1151 -j
-python native/kokoro_hip/export_weights.py --out ~/.cache/mumblebee/kokoro_v1_fp32.khip
+# Or lightweight torch-free install for native AMD ROCm/HIP Kokoro-82M via roccoro (~245x RT):
+pip install -e ".[roccoro]"
+roccoro build
+roccoro export-weights
 
 # Or with tiny-voca TTS:
 pip install -e ".[tiny-voca]"
@@ -147,8 +147,8 @@ mumblebee kokoro --input MyBook_tts_ready.txt \
   --chapter-pause 1.2 --heading-pause 0.7 --paragraph-pause 0.45 \
   --bitrate 32k --output-dir ./books
 
-# Native AMD ROCm/HIP Kokoro-82M (~245x RT synth, ~219x RT end-to-end, 831 MB GTT, auto-selected when built):
-mumblebee kokoro --input MyBook_tts_ready.txt --backend hip-native --output-dir ./books
+# Native AMD ROCm/HIP Kokoro-82M via roccoro (~245x RT synth, ~222x RT end-to-end, 831 MB GTT, auto-selected when installed):
+mumblebee kokoro --input MyBook_tts_ready.txt --backend roccoro --output-dir ./books
 
 # Force 0-GPU ONNX CPU mode (~31-35x RT, leaves GPU free for LLMs):
 mumblebee kokoro --input MyBook_tts_ready.txt --backend onnx --output-dir ./books
@@ -196,8 +196,8 @@ Real books—especially academic non-fiction and OCR'd PDFs—entangle layout no
 - **Never rely on an LLM for audio timing**: Even if a heading loses a blank line or repeats the `<<<CHAPTER: ...>>>` title, `mumblebee kokoro` deterministically strips duplicate leading chapter titles (with or without `Chapter N:` prefixes), appends terminal punctuation so Kokoro uses a clean falling intonation, and streams exact silence beats (`--lead-in`, `--chapter-pause`, `--heading-pause`, `--paragraph-pause`) straight into `ffmpeg`.
 - **Why `--speed` defaults to `1.0`**: Baking `ffmpeg atempo=1.3` into a lossy `.opus` file and then listening at `1.2×` in an audiobook player applies WSOLA time-stretching *twice* across lossy compression. Generating at clean `1.0×` lets your player handle speed adjustment in a single pass with noticeably cleaner audio.
 
-### 5. Why Native HIP Kernels (`hip-native`) Reach 245× RT — and Why ONNX CPU Beats PyTorch ROCm
-- **`Kokoro-82M` native HIP engine (`native/kokoro_hip/`, `--backend hip-native`)**: PyTorch ROCm (`cudnn=True`) triggers a MIOpen workspace fallback (`705 MB required, provided 0`) on Kokoro's 1D transposed convolutions (< 1× RT), and even with `cudnn=False` + 6 FP16 streams PyTorch tops out at ~59× RT while consuming **9.47 GB GTT**. Existing GGML ports (`kokoro.cpp` Vulkan 49.6× RT, `audio.cpp` HIP 16.4× RT) bottleneck on unfused `AdaIN`/`Snake1d`, `im2col`, and unbatched BiLSTM kernel launches. Our standalone C++/HIP engine writes a roofline-tuned implicit-GEMM `gfx1151` wave32 WMMA Conv1d/GEMM kernel (`27.6 TFLOP/s`, fusing residual add + epilogue AdaIN stats), a single-launch persistent FP32 BiLSTM kernel (12–16× faster with exact FP32 durations), and on-GPU `SineGen` + 20-pt STFT/iSTFT. Combined with longest-first chapter scheduling across up to 8 concurrent `ffmpeg` Opus encoders, it reaches **245.3× RT synthesis / 219.4× RT end-to-end** (full 9-hour audiobook in **2m 27s**) in **831 MB GTT** (`env_mel_lsd = 0.0395 dB`, `env_mel_cos = 0.9999986` vs PyTorch) with **zero `torch`/`onnxruntime`/`transformers`** at inference time.
+### 5. Why Native HIP Kernels ([roccoro](https://github.com/sergeyplis/roccoro)) Reach 245× RT — and Why ONNX CPU Beats PyTorch ROCm
+- **`Kokoro-82M` native HIP engine ([`sergeyplis/roccoro`](https://github.com/sergeyplis/roccoro), `--backend roccoro` / `--backend hip-native`)**: PyTorch ROCm (`cudnn=True`) triggers a MIOpen workspace fallback (`705 MB required, provided 0`) on Kokoro's 1D transposed convolutions (< 1× RT), and even with `cudnn=False` + 6 FP16 streams PyTorch tops out at ~59× RT while consuming **9.47 GB GTT**. Existing GGML ports (`kokoro.cpp` Vulkan 49.6× RT, `audio.cpp` HIP 16.4× RT) bottleneck on unfused `AdaIN`/`Snake1d`, `im2col`, and unbatched BiLSTM kernel launches. Our standalone C++/HIP engine (`roccoro`) writes a roofline-tuned implicit-GEMM `gfx1151` wave32 WMMA Conv1d/GEMM kernel (`27.6 TFLOP/s`, fusing residual add + epilogue AdaIN stats), a single-launch persistent FP32 BiLSTM kernel (12–16× faster with exact FP32 durations), and on-GPU `SineGen` + 20-pt STFT/iSTFT. Combined with longest-first chapter scheduling across up to 8 concurrent `ffmpeg` Opus encoders, it reaches **245.3× RT synthesis / 222× RT end-to-end** (full 8–9h audiobook in **~2m 15s–2m 27s**) in **831 MB GTT** (`env_mel_lsd = 0.0395 dB`, `env_mel_cos = 0.9999986` vs PyTorch) with **zero `torch`/`onnxruntime`/`transformers`** at inference time.
 - **`Kokoro-82M` CPU fallback**: When no ROCm GPU / native binary is present, **16-core ONNX Runtime CPU FP32** hits **~31–35× RT** with **0 MB GPU**, and **Hybrid (CPU ONNX + 4 GPU streams)** reaches **~40.5× RT**.
 - **`tiny-voca` (4.5M params)**: Kernel-launch bound on GPU (~98–343× RT on Radeon 8060S). Running 1 single-threaded ONNX session per physical core (`16w × 1T`, pre-optimized `--optimized` + `ORT_ENABLE_ALL`, LPT longest-first scheduling, `dizione` frontend) hits **~1,150–1,200× RT** in lossless FP32 with 0 MB GPU.
 - **Why INT8 ONNX was rejected for both models**: On `tiny-voca`, INT8 MatMul gave only +15% speed while altering durations on 115/119 sentences; on `Kokoro-82M`, INT8 was *slower* (21.4× vs 31.1× RT) and shifted 27/28 chunk lengths. Lossless FP32 (or FP32-accumulated WMMA with FP32 BiLSTM duration prediction) won on both quality and reliability.
