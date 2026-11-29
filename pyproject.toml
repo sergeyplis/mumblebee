@@ -24,6 +24,9 @@ kokoro = [
     "kokoro>=0.9.4",
     "torch>=2.4",
 ]
+kokoro-hip = [
+    "misaki[en]>=0.9.4",
+]
 tiny-voca = [
     "tiny-voca @ git+https://github.com/n4ze3m/tiny-voca",
     "dizione @ git+https://github.com/n4ze3m/dizione",
