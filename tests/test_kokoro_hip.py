@@ -34,6 +34,8 @@ class TestKokoroHip(unittest.TestCase):
         self.assertEqual(len(long_ids), 512)
 
     def test_request_and_response_framing(self):
+        if kokoro_hip._roccoro is None:
+            self.skipTest("roccoro not installed")
         s0 = np.linspace(-1.0, 1.0, 256, dtype=np.float32)
         s1 = np.linspace(1.0, -1.0, 256, dtype=np.float32)
         frame = kokoro_hip.encode_request_frame(
@@ -62,6 +64,8 @@ class TestKokoroHip(unittest.TestCase):
         np.testing.assert_allclose(decoded[1], w1)
 
     def test_torch_free_voice_loading_bin_pt_and_blend(self):
+        if kokoro_hip._roccoro is None:
+            self.skipTest("roccoro not installed")
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             arr_a = np.arange(4 * 256, dtype=np.float32).reshape(4, 256)
@@ -82,6 +86,8 @@ class TestKokoroHip(unittest.TestCase):
             np.testing.assert_allclose(blended, (arr_a + arr_b) / 2.0)
 
     def test_misaki_en_tokenize_splits_over_510(self):
+        if kokoro_hip._roccoro is None:
+            self.skipTest("roccoro not installed")
         g2p = object.__new__(kokoro_hip.MisakiG2P)
         tokens = [_DummyToken("a" * 100, " ") for _ in range(4)]
         tokens.append(_DummyToken(".", " "))
@@ -91,21 +97,25 @@ class TestKokoroHip(unittest.TestCase):
         self.assertTrue(all(len(c) <= 510 for c in chunks))
         self.assertTrue(chunks[0].endswith("."))
 
-    def test_parse_args_accepts_hip_native(self):
+    def test_parse_args_accepts_hip_native_and_roccoro(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tf:
             tf.write("Hello world.")
             tmp_path = tf.name
         try:
             with mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"):
                 args = tts_kokoro.parse_args(["--input", tmp_path, "--backend", "hip-native"])
-            self.assertEqual(args.backend, "hip-native")
+                self.assertEqual(args.backend, "hip-native")
+                args_r = tts_kokoro.parse_args(["--input", tmp_path, "--backend", "roccoro"])
+                self.assertEqual(args_r.backend, "roccoro")
         finally:
             os.unlink(tmp_path)
 
     def test_engine_discovery_env_overrides(self):
+        if kokoro_hip._roccoro is None:
+            self.skipTest("roccoro not installed")
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            fake_bin = td_p / "kokoro_hip_cli"
+            fake_bin = td_p / "roccoro-engine"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
             fake_bin.chmod(0o755)
             fake_w = td_p / "kokoro_v1_fp32.khip"
@@ -113,10 +123,22 @@ class TestKokoroHip(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
+                    "ROCCORO_BIN": str(fake_bin),
+                    "ROCCORO_WEIGHTS": str(fake_w),
+                },
+            ):
+                self.assertEqual(kokoro_hip.find_kokoro_hip_binary(), fake_bin)
+                self.assertEqual(kokoro_hip.find_kokoro_hip_weights(), fake_w)
+            with mock.patch.dict(
+                os.environ,
+                {
                     "MUMBLEBEE_KOKORO_HIP_BIN": str(fake_bin),
                     "MUMBLEBEE_KOKORO_HIP_WEIGHTS": str(fake_w),
                 },
+                clear=False,
             ):
+                os.environ.pop("ROCCORO_BIN", None)
+                os.environ.pop("ROCCORO_WEIGHTS", None)
                 self.assertEqual(kokoro_hip.find_kokoro_hip_binary(), fake_bin)
                 self.assertEqual(kokoro_hip.find_kokoro_hip_weights(), fake_w)
 

@@ -24,8 +24,11 @@ kokoro = [
     "kokoro>=0.9.4",
     "torch>=2.4",
 ]
+roccoro = [
+    "roccoro @ git+https://github.com/sergeyplis/roccoro.git",
+]
 kokoro-hip = [
-    "misaki[en]>=0.9.4",
+    "roccoro @ git+https://github.com/sergeyplis/roccoro.git",
 ]
 tiny-voca = [
     "tiny-voca @ git+https://github.com/n4ze3m/tiny-voca",
