@@ -46,7 +46,9 @@ class TestEpubExtraction(unittest.TestCase):
                     "OEBPS/ch1.xhtml",
                     """<html xmlns:epub="http://www.idpf.org/ops"><body>
 <h1>Chapter 1</h1>
-<p>Clean prose here<sup>14</sup> with 2<sup>nd</sup> ordinal kept.</p>
+<p>Clean prose here<sup>14</sup> with 2<sup>nd</sup> ordinal kept
+and wrapped across pretty-printed
+HTML source lines.</p>
 <figure><img src="x.png"/><figcaption>Figure 1: Should be stripped.</figcaption></figure>
 <aside epub:type="footnote"><p>Footnote body to strip.</p></aside>
 </body></html>""",
@@ -55,7 +57,7 @@ class TestEpubExtraction(unittest.TestCase):
 
             text, meta = extract_epub(epub)
             self.assertEqual(meta, {"title": "Test EPUB Book", "author": "Ada Lovelace"})
-            self.assertIn("2nd ordinal kept", text)
+            self.assertIn("2nd ordinal kept and wrapped across pretty-printed HTML source lines.", text)
             self.assertNotIn("14", text)
             self.assertNotIn("Figure 1", text)
             self.assertNotIn("Footnote body", text)

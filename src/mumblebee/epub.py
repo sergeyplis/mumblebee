@@ -22,6 +22,7 @@ class _EpubHTMLTextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
         self._in_sup = 0
+        self._in_pre = 0
         self._sup_buf: list[str] = []
         self._parts: list[str] = []
 
@@ -44,6 +45,11 @@ class _EpubHTMLTextExtractor(HTMLParser):
             self._skip_depth = 1
             return
 
+        if t == "pre":
+            self._in_pre += 1
+            self._parts.append("\n\n")
+            return
+
         if t == "sup":
             self._in_sup += 1
             self._sup_buf = []
@@ -58,6 +64,10 @@ class _EpubHTMLTextExtractor(HTMLParser):
         t = tag.lower()
         if self._skip_depth > 0:
             self._skip_depth -= 1
+            return
+        if t == "pre" and self._in_pre > 0:
+            self._in_pre -= 1
+            self._parts.append("\n\n")
             return
         if t == "sup" and self._in_sup > 0:
             self._in_sup -= 1
@@ -78,6 +88,9 @@ class _EpubHTMLTextExtractor(HTMLParser):
         if self._in_sup > 0:
             self._sup_buf.append(data)
             return
+        # HTML/XHTML source newlines & tabs outside <pre> are word separators, not line breaks.
+        if self._in_pre == 0:
+            data = re.sub(r"[\r\n\t]+", " ", data)
         self._parts.append(data)
 
     def get_text(self) -> str:

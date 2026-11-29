@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from mumblebee.pronunciation import (
+    extract_candidates,
     filter_and_validate_fixes,
     kokoro_ipa_to_standard,
     phonetic_skeleton,
@@ -90,6 +91,29 @@ class TestPronunciationAudit(unittest.TestCase):
                 )
         self.assertEqual(overrides, {})
         self.assertTrue(stats["timed_out"])
+
+    def test_extract_candidates_keeps_curly_apostrophe_contractions_intact(self):
+        fake_pipe = types.SimpleNamespace(
+            g2p=types.SimpleNamespace(
+                lexicon=types.SimpleNamespace(
+                    golds={"didn't": 1, "doesn't": 1, "isn't": 1, "wasn't": 1, "company": 1, "market": 1, "work": 1}
+                )
+            )
+        )
+        class _Pipe:
+            g2p = fake_pipe.g2p
+            def __call__(self, text, **kwargs):
+                return [(None, "tɛst", None)]
+
+        body = (
+            "The company\u2019s product didn\u2019t fit and doesn\u2019t work. "
+            "It isn\u2019t clear why it wasn\u2019t obvious to Bucyrus and Bucyrus."
+        )
+        cands = extract_candidates(body, _Pipe(), max_candidates=20)
+        terms = {c["term"] for c in cands}
+        for broken in ("didn", "doesn", "isn", "wasn", "didn\u2019t", "doesn\u2019t", "isn\u2019t", "wasn\u2019t", "company\u2019s"):
+            self.assertNotIn(broken, terms)
+        self.assertIn("Bucyrus", terms)
 
 
 if __name__ == "__main__":
