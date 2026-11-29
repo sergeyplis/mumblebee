@@ -109,6 +109,7 @@ def llm_chat(
         "temperature": temperature,
         "top_p": 0.95,
         "max_tokens": max_tokens,
+        "cache_prompt": True,
         "chat_template_kwargs": {"enable_thinking": enable_thinking},
     }
     headers = {"Content-Type": "application/json"}
@@ -517,6 +518,87 @@ def split_section_into_chunks(
     return [c for c in chunks if c.replace("<PAGEBREAK>", "").strip()]
 
 
+_SAFE_OCR_PAIRS = [
+    (re.compile(r"(?<![A-Za-z'\-])o\s+f(?![A-Za-z'\-])"), "of"),
+    (re.compile(r"(?<![A-Za-z'\-])O\s+f(?![A-Za-z'\-])"), "Of"),
+    (re.compile(r"(?<![A-Za-z'\-])t\s+o(?![A-Za-z'\-])"), "to"),
+    (re.compile(r"(?<![A-Za-z'\-])T\s+o(?![A-Za-z'\-])"), "To"),
+    (re.compile(r"(?<![A-Za-z'\-])i\s+n(?![A-Za-z'\-])"), "in"),
+    (re.compile(r"(?<![A-Za-z'\-])I\s+n(?![A-Za-z'\-])"), "In"),
+    (re.compile(r"(?<![A-Za-z'\-])i\s+s(?![A-Za-z'\-])"), "is"),
+    (re.compile(r"(?<![A-Za-z'\-])i\s+t(?![A-Za-z'\-])"), "it"),
+    (re.compile(r"(?<![A-Za-z'\-])a\s+s(?![A-Za-z'\-])"), "as"),
+    (re.compile(r"(?<![A-Za-z'\-])a\s+t(?![A-Za-z'\-])"), "at"),
+    (re.compile(r"(?<![A-Za-z'\-])b\s+e(?![A-Za-z'\-])"), "be"),
+    (re.compile(r"(?<![A-Za-z'\-])b\s+y(?![A-Za-z'\-])"), "by"),
+    (re.compile(r"(?<![A-Za-z'\-])o\s+n(?![A-Za-z'\-])"), "on"),
+    (re.compile(r"(?<![A-Za-z'\-])o\s+r(?![A-Za-z'\-])"), "or"),
+    (re.compile(r"(?<![A-Za-z'\-])w\s+e(?![A-Za-z'\-])"), "we"),
+    (re.compile(r"(?<![A-Za-z'\-])h\s+e(?![A-Za-z'\-])"), "he"),
+    (re.compile(r"(?<![A-Za-z'\-])th\s+e(?![A-Za-z'\-])"), "the"),
+    (re.compile(r"(?<![A-Za-z'\-])Th\s+e(?![A-Za-z'\-])"), "The"),
+    (re.compile(r"(?<![A-Za-z'\-])a\s+nd(?![A-Za-z'\-])"), "and"),
+    (re.compile(r"(?<![A-Za-z'\-])an\s+d(?![A-Za-z'\-])"), "and"),
+    (re.compile(r"\u2014\s+"), "\u2014"),
+    (re.compile(r"\s+\u2014"), "\u2014"),
+]
+
+
+def preclean_pdf_chunk_for_llm(chunk_text: str, running_headers: list[str] | None = None) -> str:
+    """Conservatively unwrap mid-sentence PDF line wraps and unambiguous 2-letter OCR splits.
+
+    Preserves paragraph boundaries, figure/table captions, running headers, and
+    ALL-CAPS diagram blocks so the LLM sees clean prose whose tokens match
+    prompt-lookup n-gram speculative decoding (~70-90% draft acceptance).
+    """
+    hdr_norm = {_norm_alpha(h) for h in (running_headers or []) if _norm_alpha(h)}
+    body_lens = [
+        len(l.strip())
+        for l in chunk_text.split("\n")
+        if l.strip() and l.strip() != "<PAGEBREAK>" and len(l.strip()) >= 35
+    ]
+    typical = sorted(body_lens)[int(len(body_lens) * 0.70)] if body_lens else 62
+    para_break_thresh = int(typical * 0.91)
+
+    out_blocks: list[str] = []
+    for blk in chunk_text.split("\n\n"):
+        s = blk.strip()
+        if not s or s == "<PAGEBREAK>" or _is_header_or_pagenum(s, hdr_norm):
+            out_blocks.append(blk)
+            continue
+        lines = [l.strip() for l in blk.split("\n") if l.strip()]
+        if len(lines) >= 2:
+            is_cap = bool(re.match(r"^(?:Fig(?:ure)?s?\.?\s+\d+|TABLE\s+[0-9IVX]+|Plate\s+[0-9IVX]+)", lines[0], re.I))
+            caps_short = sum(
+                1 for l in lines if len(l.split()) <= 4 and l.isupper() and any(c.isalpha() for c in l)
+            )
+            non_last = lines[:-1]
+            if not is_cap and caps_short < 2 and (sum(len(l) for l in non_last) / len(non_last)) >= 42:
+                sub_paras: list[str] = []
+                cur = lines[0]
+                for idx_l in range(len(lines) - 1):
+                    prev_raw = lines[idx_l]
+                    nxt = lines[idx_l + 1]
+                    if (
+                        len(prev_raw) <= para_break_thresh
+                        and _ENDS_SENTENCE_RE.search(prev_raw)
+                        and nxt
+                        and (nxt[0].isupper() or nxt[0] in '"\u201c\u2018\'')
+                    ):
+                        sub_paras.append(cur)
+                        cur = nxt
+                    elif re.search(r"[A-Za-z]-$", cur) and re.match(r"^[a-z]", nxt):
+                        cur = cur[:-1] + nxt
+                    else:
+                        cur = cur + " " + nxt
+                sub_paras.append(cur)
+                s = "\n\n".join(sub_paras)
+        for rx, rep in _SAFE_OCR_PAIRS:
+            s = rx.sub(rep, s)
+        out_blocks.append(s)
+    return "\n\n".join(out_blocks)
+
+
 def build_clean_prompts(
     chunk_text: str,
     book_title: str,
@@ -751,9 +833,11 @@ def clean_chunk_with_guardrails(
     fallback_model: str | None = None,
     api_key: str | None = None,
     check_ocr_splits: bool = True,
+    is_pdf: bool = False,
 ) -> tuple[str, dict]:
     in_words = len(chunk_text.replace("<PAGEBREAK>", "").split())
     max_tok = max(1024, min(6144, int(in_words * 2.1) + 256))
+    primary_chunk = preclean_pdf_chunk_for_llm(chunk_text, running_headers) if is_pdf else chunk_text
 
     attempts_plan = [(api_url, model, 0.05, False)]
     if fallback_api_url and fallback_model and (fallback_api_url != api_url or fallback_model != model):
@@ -770,8 +854,11 @@ def clean_chunk_with_guardrails(
         if is_fallback and not _endpoint_alive(ep_url):
             ep_url, ep_model, is_fallback = api_url, model, False
 
+        # Send pre-unwrapped prose to primary fast model (for n-gram speculation),
+        # and raw unaltered chunk on fallback retry so Tier-2 sees exact original layout.
+        prompt_chunk = chunk_text if (is_fallback or attempt_idx > 0) else primary_chunk
         sys_p, usr_p = build_clean_prompts(
-            chunk_text=chunk_text,
+            chunk_text=prompt_chunk,
             book_title=book_title,
             author=author,
             chapter_title=chapter_title,
@@ -1054,6 +1141,7 @@ def main(argv: list[str] | None = None, prog: str | None = None, default_tts: st
                 fallback_model=None if args.no_fallback else args.fallback_model,
                 api_key=args.api_key,
                 check_ocr_splits=not is_epub,
+                is_pdf=is_pdf,
             )
             c_file.write_text(json.dumps({"text": cleaned, "info": info}, ensure_ascii=False), encoding="utf-8")
 

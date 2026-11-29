@@ -30,15 +30,19 @@ case "${1:-status}" in
       --alias qwen3-4b-instruct \
       --host 127.0.0.1 \
       --port "$PORT" \
-      -c 32768 \
+      -c 24576 \
       -ngl 999 \
       --flash-attn on \
       --parallel 4 \
       --cont-batching \
       --batch-size 2048 \
-      --ubatch-size 512 \
-      --cache-type-k f16 \
-      --cache-type-v f16 \
+      --ubatch-size 1024 \
+      --cache-type-k q8_0 \
+      --cache-type-v q8_0 \
+      --spec-type ngram-simple \
+      --spec-ngram-simple-size-n 4 \
+      --spec-ngram-simple-size-m 48 \
+      --spec-ngram-simple-min-hits 1 \
       >"$LOG" 2>&1 </dev/null &
     for i in $(seq 1 30); do
       if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then

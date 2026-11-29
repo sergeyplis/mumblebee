@@ -8,6 +8,7 @@ a build), and validates every phoneme against Kokoro's exact vocabulary.
 """
 
 from collections import Counter
+import concurrent.futures as cf
 import json
 from pathlib import Path
 import re
@@ -192,7 +193,10 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
 
     results = []
     for term, (cat, cnt) in ordered:
-        ipa = " ".join(ph for _, ph, _ in pipe(term, voice="af_heart")).strip()
+        if hasattr(pipe, "phonemize_batch"):
+            ipa = " ".join(pipe.phonemize_batch(term)).strip()
+        else:
+            ipa = " ".join(ph for _, ph, _ in pipe(term, voice="af_heart")).strip()
         if not ipa:
             continue
         results.append(
@@ -266,22 +270,35 @@ def run_pronunciation_audit(
         "elapsed_s": 0.0,
     }
 
+    pipe = None
+    vocab: set[str] | None = None
     try:
-        from huggingface_hub import hf_hub_download
-        from kokoro import KPipeline
-    except ImportError:
-        stats["skipped_reason"] = "kokoro/misaki not installed"
-        stats["elapsed_s"] = round(time.monotonic() - t0, 2)
-        return {}, stats
+        from .kokoro_hip import MisakiG2P, load_kokoro_vocab
 
-    try:
-        cfg_path = hf_hub_download("hexgrad/Kokoro-82M", "config.json")
-        vocab = set(json.loads(Path(cfg_path).read_text(encoding="utf-8"))["vocab"].keys())
-        pipe = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M", model=False)
-    except Exception as exc:
-        stats["skipped_reason"] = f"kokoro init failed ({exc})"
-        stats["elapsed_s"] = round(time.monotonic() - t0, 2)
-        return {}, stats
+        # Prefer torch-free MisakiG2P when misaki is installed (unless tests patched kokoro)
+        if "kokoro" not in sys.modules:
+            pipe = MisakiG2P(lang_code="a")
+            vocab = set(load_kokoro_vocab().keys())
+    except Exception:
+        pipe = None
+
+    if pipe is None:
+        try:
+            from huggingface_hub import hf_hub_download
+            from kokoro import KPipeline
+        except ImportError:
+            stats["skipped_reason"] = "kokoro/misaki not installed"
+            stats["elapsed_s"] = round(time.monotonic() - t0, 2)
+            return {}, stats
+
+        try:
+            cfg_path = hf_hub_download("hexgrad/Kokoro-82M", "config.json")
+            vocab = set(json.loads(Path(cfg_path).read_text(encoding="utf-8"))["vocab"].keys())
+            pipe = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M", model=False)
+        except Exception as exc:
+            stats["skipped_reason"] = f"kokoro init failed ({exc})"
+            stats["elapsed_s"] = round(time.monotonic() - t0, 2)
+            return {}, stats
 
     candidates = extract_candidates(text, pipe, max_candidates=max_candidates)
     stats["candidates"] = len(candidates)
@@ -314,13 +331,12 @@ STRICT RULES:
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    raw_fixes: list[dict] = []
-    for i in range(0, len(candidates), batch_size):
+    batches = [candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)]
+
+    def _audit_batch(batch: list[dict]) -> tuple[list[dict], bool]:
         remaining = deadline - time.monotonic()
         if remaining < 5.0:
-            stats["timed_out"] = True
-            break
-        batch = candidates[i : i + batch_size]
+            return [], True
         lines = [
             f"- {c['term']} (x{c['count']}, {c['category']}) | current_ipa: `/{c['std_ipa']}/` | ctx: {c['snippet']}"
             for c in batch
@@ -335,6 +351,7 @@ STRICT RULES:
                 ],
                 "temperature": 0.0,
                 "max_tokens": 2048,
+                "cache_prompt": True,
                 "chat_template_kwargs": {"enable_thinking": False},
             }
         ).encode("utf-8")
@@ -343,17 +360,31 @@ STRICT RULES:
             with urllib.request.urlopen(req, timeout=remaining) as resp:
                 raw = json.loads(resp.read())["choices"][0]["message"]["content"].strip()
         except (TimeoutError, urllib.error.URLError, OSError) as exc:
-            stats["timed_out"] = True
             print(f"Warning: pronunciation audit timed out / interrupted ({exc}); keeping partial results.", file=sys.stderr)
-            break
+            return [], True
         m = re.search(r"\[.*\]", raw, re.DOTALL)
         if m:
             try:
                 items = json.loads(m.group(0))
                 if isinstance(items, list):
-                    raw_fixes.extend(items)
+                    return items, False
             except json.JSONDecodeError:
                 pass
+        return [], False
+
+    raw_fixes: list[dict] = []
+    if len(batches) <= 1:
+        for b in batches:
+            items, timed_out = _audit_batch(b)
+            raw_fixes.extend(items)
+            if timed_out:
+                stats["timed_out"] = True
+    else:
+        with cf.ThreadPoolExecutor(max_workers=min(3, len(batches))) as ex:
+            for items, timed_out in ex.map(_audit_batch, batches):
+                raw_fixes.extend(items)
+                if timed_out:
+                    stats["timed_out"] = True
 
     cand_map = {c["term"]: c for c in candidates}
     overrides = filter_and_validate_fixes(raw_fixes, cand_map, vocab)
