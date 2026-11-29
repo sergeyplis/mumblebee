@@ -1,9 +1,11 @@
-"""Parallel Kokoro-82M audiobook CLI (ONNX CPU, Hybrid CPU+GPU, ROCm/CUDA, PyTorch).
+"""Parallel Kokoro-82M audiobook CLI (HIP Native, ONNX CPU, Hybrid CPU+GPU, ROCm/CUDA, PyTorch).
 
 Reads plain text or mumblebee <<<CHAPTER: ...>>> scripts, synthesizes chunks in
-parallel (longest-first LPT scheduling), streams PCM directly into background
-ffmpeg libopus encoders with Vorbis metadata tags, and auto-fetches cover.png.
+parallel, streams PCM directly into background ffmpeg libopus encoders with
+Vorbis metadata tags, and auto-fetches cover.png.
 """
+
+from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
@@ -18,17 +20,20 @@ import sys
 import tempfile
 import threading
 import time
+from typing import TYPE_CHECKING
 import warnings
 
 os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
 
 import numpy as np
-import onnxruntime as ort
-from huggingface_hub import hf_hub_download
 from tqdm import tqdm
 
 from .cover import fetch_book_cover
 from .hw import cache_dir, physical_cpu_count, process_running
+from .kokoro_hip import HipNativeKokoroEngine, hip_native_available
+
+if TYPE_CHECKING:
+    import onnxruntime as ort
 
 MAX_CHUNK_CHARS = 500
 DEFAULT_MAX_CHARS_PER_FILE = 20_000
@@ -310,6 +315,9 @@ def build_atempo_chain(speed: float) -> str | None:
 
 
 def ensure_ort_model() -> Path:
+    import onnxruntime as ort
+    from huggingface_hub import hf_hub_download
+
     ort_model = cache_dir() / "kokoro_v1_opt_ort.onnx"
     if ort_model.exists():
         return ort_model
@@ -324,6 +332,8 @@ def ensure_ort_model() -> Path:
 
 
 def make_ort_session(model_path: Path, intra_threads: int = 1) -> ort.InferenceSession:
+    import onnxruntime as ort
+
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     so.intra_op_num_threads = intra_threads
@@ -341,6 +351,7 @@ class FastKokoroEngine:
 
     def __init__(self, backend: str, voice: str, workers: int, gpu_streams: int = 4, lang_code: str = "a"):
         import torch
+        from huggingface_hub import hf_hub_download
         from kokoro import KPipeline
 
         self.torch = torch
@@ -684,28 +695,54 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
     t_book0 = time.perf_counter()
     total_audio_s = 0.0
 
+    # Filter already-completed chapters (resume) and schedule longest chapters first
+    # so slow single-threaded ffmpeg Opus encodes finish well before the last GPU chapter.
+    pending_jobs = []
+    for job in jobs:
+        out_file = job[0]
+        if args.resume and out_file.is_file() and out_file.stat().st_size > 0:
+            print(f"Skipping existing {out_file}")
+            continue
+        pending_jobs.append(job)
+    if len(pending_jobs) > 2:
+        pending_jobs.sort(key=lambda j: -len(j[3]))
+
+    def _phonemize_job(job_tuple):
+        _, _, spoken_heading, part_text, _, _ = job_tuple
+        segments = build_narration_segments(
+            part_text,
+            chapter_title=spoken_heading,
+            chapter_pause=args.chapter_pause,
+            heading_pause=args.heading_pause,
+            paragraph_pause=args.paragraph_pause,
+            pronunciations=pronunciations,
+        )
+        phonemes_list: list[str] = []
+        pauses_list: list[float] = []
+        for chunk_text, pause_after in segments:
+            sub_ps = engine.phonemize_batch(chunk_text)
+            for s_idx, ps in enumerate(sub_ps):
+                phonemes_list.append(ps)
+                pauses_list.append(pause_after if s_idx == len(sub_ps) - 1 else 0.0)
+        return phonemes_list, pauses_list
+
+    enc_workers = min(8, max(2, physical_cpu_count()))
     encode_futures: list[tuple[Path, cf.Future]] = []
-    with cf.ThreadPoolExecutor(max_workers=2) as enc_pool:
-        for out_file, part_title, spoken_heading, part_text, part_idx, part_total in jobs:
-            if args.resume and out_file.is_file() and out_file.stat().st_size > 0:
-                print(f"Skipping existing {out_file}")
-                continue
+    use_g2p_prefetch = getattr(engine, "backend", None) == "hip-native" and len(pending_jobs) > 1
+    with cf.ThreadPoolExecutor(max_workers=enc_workers) as enc_pool, cf.ThreadPoolExecutor(max_workers=1) as g2p_pool:
+        next_g2p_fut = g2p_pool.submit(_phonemize_job, pending_jobs[0]) if (use_g2p_prefetch and pending_jobs) else None
+        for j_idx, job in enumerate(pending_jobs):
+            out_file, part_title, spoken_heading, part_text, part_idx, part_total = job
             try:
-                segments = build_narration_segments(
-                    part_text,
-                    chapter_title=spoken_heading,
-                    chapter_pause=args.chapter_pause,
-                    heading_pause=args.heading_pause,
-                    paragraph_pause=args.paragraph_pause,
-                    pronunciations=pronunciations,
-                )
-                phonemes_list: list[str] = []
-                pauses_list: list[float] = []
-                for chunk_text, pause_after in segments:
-                    sub_ps = engine.phonemize_batch(chunk_text)
-                    for s_idx, ps in enumerate(sub_ps):
-                        phonemes_list.append(ps)
-                        pauses_list.append(pause_after if s_idx == len(sub_ps) - 1 else 0.0)
+                if next_g2p_fut is not None:
+                    phonemes_list, pauses_list = next_g2p_fut.result()
+                    next_g2p_fut = (
+                        g2p_pool.submit(_phonemize_job, pending_jobs[j_idx + 1])
+                        if j_idx + 1 < len(pending_jobs)
+                        else None
+                    )
+                else:
+                    phonemes_list, pauses_list = _phonemize_job(job)
                 if not phonemes_list:
                     print(f"Warning: skipping empty section '{part_title}'", file=sys.stderr)
                     continue
@@ -743,7 +780,16 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
                 )
                 encode_futures.append((out_file, fut))
 
-                while len(encode_futures) >= 2:
+                # Reap any already-finished encodes immediately; only block if all workers are full
+                still_running: list[tuple[Path, cf.Future]] = []
+                for p_done, f_done in encode_futures:
+                    if f_done.done():
+                        f_done.result()
+                        print(f"Saved {p_done} ({p_done.stat().st_size / (1024 * 1024):.2f} MB)")
+                    else:
+                        still_running.append((p_done, f_done))
+                encode_futures = still_running
+                while len(encode_futures) >= enc_workers:
                     done_path, done_fut = encode_futures.pop(0)
                     done_fut.result()
                     print(f"Saved {done_path} ({done_path.stat().st_size / (1024 * 1024):.2f} MB)")
@@ -781,9 +827,9 @@ def parse_args(argv: list[str] | None = None, prog: str | None = None):
     parser.add_argument("--lang", default="a", help="Kokoro language code (default: a = American English)")
     parser.add_argument(
         "--backend",
-        choices=("auto", "hybrid", "onnx", "rocm", "gpu", "pytorch"),
+        choices=("auto", "hip-native", "hybrid", "onnx", "rocm", "gpu", "pytorch"),
         default="auto",
-        help="inference backend: auto (onnx CPU when llama-server is running, hybrid CPU+GPU otherwise), hybrid, onnx, rocm/gpu, pytorch",
+        help="inference backend: auto (hip-native when available, else onnx CPU when llama-server is running, hybrid otherwise), hip-native, hybrid, onnx, rocm/gpu, pytorch",
     )
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto", help="device override")
     parser.add_argument("--by-chapter", action="store_true", help="output one Opus file per <<<CHAPTER: ...>>> section (auto-enabled when markers exist)")
@@ -825,35 +871,55 @@ def parse_args(argv: list[str] | None = None, prog: str | None = None):
 
 def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     args = parse_args(argv=argv, prog=prog)
-    import torch
     backend = args.backend
-    if backend == "auto":
-        if args.device == "cpu" or not torch.cuda.is_available() or process_running("llama-server"):
-            backend = "onnx"
-        else:
-            backend = "hybrid"
-    elif backend in ("rocm", "gpu", "hybrid") and not torch.cuda.is_available():
-        print("Warning: GPU not detected; falling back to onnx CPU backend.", file=sys.stderr)
-        backend = "onnx"
+    if backend == "auto" and args.device != "cpu" and hip_native_available():
+        backend = "hip-native"
 
-    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none"
-    print(f"Initializing Kokoro [backend={backend}, workers={args.workers}, gpu={gpu_name}]...")
     t_init0 = time.perf_counter()
-    try:
-        engine = FastKokoroEngine(
-            backend=backend,
-            voice=args.voice,
-            workers=args.workers,
-            gpu_streams=args.gpu_streams,
-            lang_code=args.lang,
-        )
-    except Exception as error:
-        print(f"Error initializing Kokoro: {error}", file=sys.stderr)
-        return 2
+    if backend == "hip-native":
+        print(f"Initializing Kokoro [backend=hip-native, voice={args.voice}]...")
+        try:
+            engine = HipNativeKokoroEngine(
+                voice=args.voice,
+                lang_code=args.lang,
+            )
+        except Exception as error:
+            print(f"Error initializing Kokoro hip-native: {error}", file=sys.stderr)
+            return 2
+    else:
+        import torch
+
+        if backend == "auto":
+            if args.device == "cpu" or not torch.cuda.is_available() or process_running("llama-server"):
+                backend = "onnx"
+            else:
+                backend = "hybrid"
+        elif backend in ("rocm", "gpu", "hybrid") and not torch.cuda.is_available():
+            print("Warning: GPU not detected; falling back to onnx CPU backend.", file=sys.stderr)
+            backend = "onnx"
+
+        gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none"
+        print(f"Initializing Kokoro [backend={backend}, workers={args.workers}, gpu={gpu_name}]...")
+        try:
+            engine = FastKokoroEngine(
+                backend=backend,
+                voice=args.voice,
+                workers=args.workers,
+                gpu_streams=args.gpu_streams,
+                lang_code=args.lang,
+            )
+        except Exception as error:
+            print(f"Error initializing Kokoro: {error}", file=sys.stderr)
+            return 2
+
     print(f"Engine ready in {time.perf_counter() - t_init0:.2f}s (active backend: {engine.backend})")
 
     multiple_inputs = len(args.input) > 1
-    failed = [p for p in args.input if not convert_book(p, args, multiple_inputs, engine)]
+    try:
+        failed = [p for p in args.input if not convert_book(p, args, multiple_inputs, engine)]
+    finally:
+        if hasattr(engine, "close"):
+            engine.close()
     if failed:
         print("\nFailed books: " + ", ".join(map(os.fspath, failed)), file=sys.stderr)
         return 1
