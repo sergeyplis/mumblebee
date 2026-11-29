@@ -79,22 +79,21 @@ Measured on an AMD Ryzen AI MAX+ 395 (16 Zen 5 cores / Radeon 8060S APU, 256 GB/
 Requires Python 3.10+, `ffmpeg` (with `libopus`), and `poppler-utils` (`pdftotext`, `pdftoppm`) for `.pdf` inputs.
 
 ```bash
-git clone https://github.com/sergeyplis/mumblebee.git
-cd mumblebee
-
-# With Kokoro-82M TTS (ONNX/PyTorch):
-pip install -e ".[kokoro]"
-
-# Or lightweight torch-free install for native AMD ROCm/HIP Kokoro-82M via roccoro (~245x RT):
-pip install -e ".[roccoro]"
+# Lightweight torch-free install for native AMD ROCm/HIP Kokoro-82M via roccoro (~245x RT):
+pip install "mumblebee[roccoro]"
 roccoro build
 roccoro export-weights
 
-# Or with tiny-voca TTS:
-pip install -e ".[tiny-voca]"
+# Or with Kokoro-82M CPU ONNX / PyTorch:
+pip install "mumblebee[kokoro]"
 
-# Or both:
-pip install -e ".[all]"
+# Or with tiny-voca TTS (installed from GitHub since tiny-voca/dizione are not on PyPI):
+pip install "mumblebee[tiny-voca]"
+pip install git+https://github.com/n4ze3m/tiny-voca git+https://github.com/n4ze3m/dizione
+
+# Or from a local clone:
+git clone https://github.com/sergeyplis/mumblebee.git
+cd mumblebee && pip install -e ".[roccoro]"
 ```
 
 ---

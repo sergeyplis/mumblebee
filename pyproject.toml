@@ -1,15 +1,22 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mumblebee"
 version = "0.1.0"
-description = "Turn messy PDFs, EPUBs, and OCR'd books into clean, chaptered, cover-tagged local audiobooks using local LLMs and parallel ONNX TTS."
+description = "Turn messy PDFs, EPUBs, and OCR'd books into clean, chaptered, cover-tagged local audiobooks using local LLMs and fast local TTS (roccoro HIP / ONNX)."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Sergey Plis" }]
 requires-python = ">=3.10"
+keywords = ["audiobook", "tts", "kokoro", "roccoro", "epub", "pdf", "ocr", "opus", "local-llm"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
 dependencies = [
     "numpy>=1.24",
     "onnxruntime>=1.18",
@@ -25,19 +32,22 @@ kokoro = [
     "torch>=2.4",
 ]
 roccoro = [
-    "roccoro @ git+https://github.com/sergeyplis/roccoro.git",
+    "roccoro>=0.1.1",
 ]
 kokoro-hip = [
-    "roccoro @ git+https://github.com/sergeyplis/roccoro.git",
+    "roccoro>=0.1.1",
 ]
 tiny-voca = [
-    "tiny-voca @ git+https://github.com/n4ze3m/tiny-voca",
-    "dizione @ git+https://github.com/n4ze3m/dizione",
     "torch>=2.4",
 ]
 all = [
-    "mumblebee[kokoro,tiny-voca]",
+    "mumblebee[kokoro,roccoro]",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sergeyplis/mumblebee"
+Repository = "https://github.com/sergeyplis/mumblebee"
+Issues = "https://github.com/sergeyplis/mumblebee/issues"
 
 [project.scripts]
 mumblebee = "mumblebee.cli:main"
