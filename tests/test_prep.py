@@ -73,6 +73,17 @@ class TestPrepPipeline(unittest.TestCase):
         ok_sig = "Good prose here.\n\nAshley Montagu"
         self.assertEqual(validate_cleaned_chunk(ok_sig, raw, ["ASHLEY MONTAGU"], "stop"), [])
 
+        # Prose paragraphs starting with a figure reference must NOT trigger false-positive caption leak
+        ok_fig_prose = (
+            "Figure 1.3 shows that the slope of the industry's experience curve remained steady.\n\n"
+            "Figures 2.5 and 2.6 illustrate clearly how disruptive technologies emerge."
+        )
+        self.assertEqual(validate_cleaned_chunk(ok_fig_prose, raw, [], "stop"), [])
+
+        # Standalone / title-cased caption without colon must still be caught
+        bad_fig_cap = "Figure 1.1 Primary Components of a Typical Disk Drive"
+        self.assertTrue(any("leaked figure/table captions" in i for i in validate_cleaned_chunk(bad_fig_cap, raw, [], "stop")))
+
     def test_postprocess_and_stitch(self):
         raw = "Here is the cleaned text:\n\nExample in the adult dog (Figure 9).\n\nSecond half."
         cleaned = postprocess_llm_chunk(raw)

@@ -111,9 +111,12 @@ def phonetic_skeleton(k_ipa: str) -> str:
 
 
 def _in_golds_with_inflection(word: str, golds: set[str]) -> bool:
-    if word in golds or word.lower() in golds:
+    w = word.replace("\u2019", "'")
+    if w in golds or w.lower() in golds:
         return True
-    wl = word.lower()
+    wl = w.lower()
+    if wl.endswith("'s") and wl[:-2] in golds:
+        return True
     if wl.endswith("ies") and (wl[:-3] + "y") in golds:
         return True
     if wl.endswith("es") and (wl[:-2] in golds or wl[:-1] in golds):
@@ -124,7 +127,7 @@ def _in_golds_with_inflection(word: str, golds: set[str]) -> bool:
         return True
     if wl.endswith("ing") and (wl[:-3] in golds or (wl[:-3] + "e") in golds):
         return True
-    if "-" in word and all((p in golds or p.lower() in golds) for p in word.split("-") if p):
+    if "-" in w and all((p in golds or p.lower() in golds) for p in w.split("-") if p):
         return True
     return False
 
@@ -166,7 +169,8 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
             cand_scores[phrase] = ("multiword", cnt)
 
     # 3. Single words missing from misaki's gold lexicon (OOV / silver / espeak fallback)
-    word_counts = Counter(re.findall(r"\b[A-Za-z][a-zA-Z-]{2,}\b", body))
+    # Keep internal straight/curly apostrophes attached so contractions (didn’t, doesn’t) aren't split.
+    word_counts = Counter(re.findall(r"\b[A-Za-z](?:[a-zA-Z-]|['\u2019](?=[A-Za-z])){2,}\b", body))
     for w, cnt in word_counts.items():
         if w in cand_scores or _in_golds_with_inflection(w, golds):
             continue
@@ -174,7 +178,7 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
             cand_scores[w] = ("non_gold", cnt)
 
     # 4. High-frequency mid-sentence proper surnames & technical domain words even if in golds
-    for w, cnt in Counter(re.findall(r"(?<=[a-z,;:\s])\b([A-Z][a-z]{3,})\b", body)).items():
+    for w, cnt in Counter(re.findall(r"(?<=[a-z,;:\s])\b([A-Z][a-z]{3,})\b(?![\u2019'][A-Za-z])", body)).items():
         if w not in cand_scores and w not in _STOP_CAPS and cnt >= 4 and w.lower() not in golds:
             cand_scores[w] = ("freq_name", cnt)
 

@@ -57,10 +57,37 @@ _VISUAL_PAREN_RE = re.compile(
     r"\s*\((?:see\s+)?(?:Figs?\.?|Figures?|Tables?|Plates?|Charts?|Diagrams?|Maps?|Illustrations?)\s+[0-9IVX]+(?:[\s,–-]+[0-9IVXa-z]+)*\)",
     re.IGNORECASE,
 )
-_FIG_CAPTION_RE = re.compile(
-    r"^\s*(?:Fig(?:ure)?s?\.?\s+\d+[\.:]|TABLE\s+[0-9IVX]+\b|Plate\s+[0-9IVX]+[\.:])",
-    re.IGNORECASE | re.MULTILINE,
+_FIG_LINE_RE = re.compile(
+    r"^\s*((?:Fig(?:ure)?s?\.?|Table|Plate)\s+(?:\d+(?:\.\d+)*|[IVX]+))(\s*[:.])?(.*)$",
+    re.IGNORECASE,
 )
+
+
+def _find_leaked_fig_captions(text: str) -> list[str]:
+    """Return leaked standalone figure/table captions while allowing normal prose references.
+
+    Distinguishes real captions ('Fig. 1. Showing skull growth.', 'Figure 1.1: Primary Components',
+    'TABLE IV') from prose paragraphs that happen to start with a figure reference
+    ('Figure 1.3 shows that...', 'Figures 2.5 and 2.6 illustrate...').
+    """
+    hits: list[str] = []
+    for ln in text.split("\n"):
+        m = _FIG_LINE_RE.match(ln)
+        if not m:
+            continue
+        label, punct, rest = m.group(1).strip(), (m.group(2) or "").strip(), m.group(3).strip()
+        if not rest:
+            hits.append(label)
+        elif punct:
+            # Explicit caption punctuation right after the full figure/table number (e.g. 'Fig. 1.' or 'Figure 1.1:')
+            hits.append(f"{label}{punct}")
+        elif rest[0].islower() or rest[0] in ",;":
+            # Prose sentence starting with a figure reference (e.g. 'Figure 1.3 shows...', 'Figures 2.5 and 2.6...')
+            continue
+        elif len(ln.split()) <= 30:
+            # Short title-cased caption without colon/period (e.g. 'Figure 1.1 Primary Components of a Disk Drive')
+            hits.append(label)
+    return hits
 _FALLBACK_LOCK = threading.Lock()
 
 
@@ -775,9 +802,9 @@ def validate_cleaned_chunk(
     if leaked_hdrs:
         issues.append(f"leaked running headers / page numbers: {leaked_hdrs[:4]}")
 
-    fig_hits = _FIG_CAPTION_RE.findall(cleaned)
+    fig_hits = _find_leaked_fig_captions(cleaned)
     if fig_hits:
-        issues.append(f"leaked figure/table captions: {[m.strip() for m in fig_hits[:4]]}")
+        issues.append(f"leaked figure/table captions: {fig_hits[:4]}")
 
     for para in cleaned.split("\n\n"):
         plines = [l.strip() for l in para.split("\n") if l.strip()]
