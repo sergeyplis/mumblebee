@@ -1,7 +1,5 @@
+import io
 import json
-from pathlib import Path
-import sys
-import tempfile
 import types
 import unittest
 from unittest import mock
@@ -14,7 +12,8 @@ from mumblebee.pronunciation import (
     run_pronunciation_audit,
     standard_ipa_to_kokoro,
 )
-from mumblebee.tts_kokoro import apply_pronunciations
+from mumblebee.kokoro_hip import BUILTIN_KOKORO_VOCAB
+from mumblebee.tts_kokoro import _phonemize_checked, apply_pronunciations, build_narration_segments
 
 
 class TestPronunciationAudit(unittest.TestCase):
@@ -57,6 +56,12 @@ class TestPronunciationAudit(unittest.TestCase):
         self.assertEqual(out["ForAllTokens"]["respell"], "For All Tokens")
         self.assertEqual(phonetic_skeleton("bˈɛɹ"), phonetic_skeleton("ˈbɛɹ"))
 
+    def test_filter_keeps_a_change_in_stressed_syllable(self):
+        candidate = {"record": {"kokoro_ipa": "ɹˈɛkɔɹd"}}
+        fixes = [{"term": "record", "fix": "ɹɛˈkɔɹd"}]
+        out = filter_and_validate_fixes(fixes, candidate, set(BUILTIN_KOKORO_VOCAB))
+        self.assertEqual(out["record"]["ipa"], "ɹɛˈkɔɹd")
+
     def test_apply_pronunciations_supports_ipa_and_respell(self):
         table = {
             "Los Angeles": {"ipa": "lˌɔs ˈænʤələs"},
@@ -67,30 +72,94 @@ class TestPronunciationAudit(unittest.TestCase):
         # Idempotent
         self.assertEqual(apply_pronunciations(res, table), res)
 
+    def test_longer_phrase_is_protected_from_overlapping_replacements(self):
+        table = {"York": {"respell": "fork"}, "New York City": "nˌu jˌɔɹk sˈɪTi"}
+        result = apply_pronunciations("New York City and York.", table)
+        self.assertEqual(result, "[New York City](/nˌu jˌɔɹk sˈɪTi/) and fork.")
+        self.assertEqual(apply_pronunciations(result, table), result)
+
+    def test_builtin_overrides_survive_chunk_boundary_and_work_in_headings(self):
+        segments = build_narration_segments(("I " * 248) + "Los Angeles today.", chapter_title="Tabu")
+        self.assertEqual(segments[0], ("[Tabu](/təbˈu/).", 1.2))
+        self.assertEqual(segments[-1][0], "[Los Angeles](/lˌɔs ˈænʤələs/) today.")
+
+    def test_preflight_rejects_dropped_or_unsupported_override(self):
+        engine = types.SimpleNamespace(
+            phonemize_batch=mock.Mock(return_value=["tˈæbu"]),
+            vocab=BUILTIN_KOKORO_VOCAB,
+        )
+        with self.assertRaisesRegex(RuntimeError, "did not preserve"):
+            _phonemize_checked(engine, "[tabu](/təbˈu/).", check_overrides=True)
+        engine.phonemize_batch.return_value = ["təbˈu"]
+        self.assertEqual(_phonemize_checked(engine, "[tabu](/təbˈu/).", check_overrides=True), ["təbˈu"])
+        with self.assertRaisesRegex(RuntimeError, "did not preserve"):
+            _phonemize_checked(engine, "[tabu](/təbˈu/) and [tabu](/təbˈu/).", check_overrides=True)
+        with self.assertRaisesRegex(RuntimeError, "unsupported phones"):
+            _phonemize_checked(engine, "[tabu](/t@bu/).", check_overrides=True)
+        engine.phonemize_batch.return_value = ["lˌɔs", "ˈænʤələs"]
+        with self.assertRaisesRegex(RuntimeError, "did not preserve"):
+            _phonemize_checked(engine, "[Los Angeles](/lˌɔs ˈænʤələs/).", check_overrides=True)
+
+    def test_audit_considers_single_occurrences_and_spoken_headings(self):
+        class G2P:
+            lexicon = types.SimpleNamespace(golds={"one": "", "met": "", "we": ""})
+
+            def __call__(self, text):
+                words = text.removesuffix(".").split()
+                tokens = [
+                    types.SimpleNamespace(
+                        text=word, whitespace=" ", phonemes="vɔɹp" if word == "vorp" else None,
+                    )
+                    for word in words
+                ]
+                return "", tokens
+
+        pipe = types.SimpleNamespace(g2p=G2P())
+        text = "<<<BOOK_AUTHOR: Unsung Author>>>\n<<<CHAPTER: Zénaga>>>\n\nWe met one vorp.\n"
+        terms = {c["term"]: c for c in extract_candidates(text, pipe)}
+        self.assertEqual(terms["vorp"]["kokoro_ipa"], "vɔɹp")
+        self.assertEqual(terms["vorp"]["snippet"], "We met one vorp.")
+        self.assertEqual(terms["Zénaga"]["kokoro_ipa"], "")
+        self.assertNotIn("Unsung Author", terms)
+
     def test_audit_timeout_gracefully_returns_partial(self):
         fake_cands = [
             {"term": "Gehlen", "category": "freq_name", "count": 6, "kokoro_ipa": "ʤˈAlən", "std_ipa": "ˈdʒeɪlən", "snippet": "Gehlen wrote..."}
         ]
-        with tempfile.TemporaryDirectory() as td:
-            cfg_path = Path(td) / "config.json"
-            cfg_path.write_text(
-                json.dumps({"vocab": {"ɡ": 1, "A": 2, "l": 3, "ə": 4, "n": 5, "ˈ": 6}}),
-                encoding="utf-8",
+        with mock.patch("mumblebee.kokoro_hip.MisakiG2P"), \
+             mock.patch("mumblebee.kokoro_hip.load_kokoro_vocab", return_value=BUILTIN_KOKORO_VOCAB), \
+             mock.patch("mumblebee.pronunciation.extract_candidates", return_value=fake_cands), \
+             mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            overrides, stats = run_pronunciation_audit(
+                "Gehlen wrote...", "Demo", "http://127.0.0.1:8080/v1/chat/completions", "mock",
+                timeout_s=10.0,
             )
-            fake_kokoro = types.SimpleNamespace(KPipeline=mock.MagicMock(return_value=mock.MagicMock()))
-            fake_hf = types.SimpleNamespace(hf_hub_download=mock.MagicMock(return_value=str(cfg_path)))
-            with mock.patch.dict(sys.modules, {"kokoro": fake_kokoro, "huggingface_hub": fake_hf}), \
-                 mock.patch("mumblebee.pronunciation.extract_candidates", return_value=fake_cands), \
-                 mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
-                overrides, stats = run_pronunciation_audit(
-                    "Gehlen wrote...",
-                    "Demo",
-                    "http://127.0.0.1:8080/v1/chat/completions",
-                    "mock",
-                    timeout_s=10.0,
-                )
         self.assertEqual(overrides, {})
         self.assertTrue(stats["timed_out"])
+
+    def test_audit_distinguishes_incomplete_response_and_ambiguous_fix(self):
+        candidate = {
+            "term": "record", "category": "ambiguous", "count": 2,
+            "kokoro_ipa": "ɹˈɛkɔɹd", "std_ipa": "ˈɹɛkɔɹd", "snippet": "They will record the record.",
+        }
+        reply = json.dumps([{"term": "record", "fix": "ɹɛˈkɔɹd"}])
+        for content, finish_reason, invalid, needs_review in (
+            (reply, "stop", 0, ["record"]),
+            (reply, "length", 1, []),
+            ("[", "stop", 1, []),
+        ):
+            body = {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
+            with self.subTest(finish_reason=finish_reason, content=content), \
+                 mock.patch("mumblebee.kokoro_hip.MisakiG2P"), \
+                 mock.patch("mumblebee.kokoro_hip.load_kokoro_vocab", return_value=BUILTIN_KOKORO_VOCAB), \
+                 mock.patch("mumblebee.pronunciation.extract_candidates", return_value=[candidate]), \
+                 mock.patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(body).encode())):
+                overrides, stats = run_pronunciation_audit(
+                    candidate["snippet"], "Demo", "http://127.0.0.1:8080/v1/chat/completions", "mock",
+                )
+            self.assertEqual(overrides, {})
+            self.assertEqual(stats["invalid_batches"], invalid)
+            self.assertEqual(stats["needs_review"], needs_review)
 
     def test_extract_candidates_keeps_curly_apostrophe_contractions_intact(self):
         fake_pipe = types.SimpleNamespace(

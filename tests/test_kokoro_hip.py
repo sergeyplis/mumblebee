@@ -4,6 +4,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import zipfile
@@ -96,6 +97,35 @@ class TestKokoroHip(unittest.TestCase):
         self.assertEqual(len(chunks), 2)
         self.assertTrue(all(len(c) <= 510 for c in chunks))
         self.assertTrue(chunks[0].endswith("."))
+
+    def test_pronunciation_overrides_reach_kokoro_tokens(self):
+        if kokoro_hip._roccoro is None:
+            self.skipTest("roccoro not installed")
+        import spacy
+
+        if not spacy.util.is_package("en_core_web_sm"):
+            self.skipTest("spaCy English model not installed")
+        frontend = kokoro_hip.MisakiG2P("a")
+        vocab = kokoro_hip.BUILTIN_KOKORO_VOCAB
+        engine = SimpleNamespace(phonemize_batch=frontend.phonemize_batch, vocab=vocab)
+        paragraph = ("I " * 248) + "Los Angeles. It was tabu."
+        for body in (paragraph, "\n\n".join(tts_kokoro.split_text(
+            paragraph,
+            protected=tts_kokoro._PronunciationOverrides(tts_kokoro.DEFAULT_PRONUNCIATIONS).pattern,
+        ))):
+            segments = tts_kokoro.build_narration_segments(body)
+            phonemes = [
+                ps for text, _ in segments
+                for ps in tts_kokoro._phonemize_checked(engine, text, check_overrides=True)
+            ]
+            inputs = [
+                bytes(kokoro_hip.phonemes_to_token_ids(ps, vocab))
+                for ps in phonemes
+            ]
+            for expected in ("lˌɔs ˈænʤələs", "təbˈu"):
+                phones = bytes(vocab[phone] for phone in expected)
+                self.assertTrue(any(phones in ids for ids in inputs), phonemes)
+            self.assertFalse(any("tˈæbu" in ps or "lˈOz ˈAnʤəlz" in ps for ps in phonemes))
 
     def test_parse_args_accepts_hip_native_and_roccoro(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tf:
