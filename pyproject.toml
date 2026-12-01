@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mumblebee"
-version = "0.1.0"
+version = "0.1.1"
 description = "Turn messy PDFs, EPUBs, and OCR'd books into clean, chaptered, cover-tagged local audiobooks using local LLMs and fast local TTS (roccoro HIP / ONNX)."
 readme = "README.md"
 license = "MIT"
@@ -32,10 +32,10 @@ kokoro = [
     "torch>=2.4",
 ]
 roccoro = [
-    "roccoro>=0.1.1",
+    "roccoro>=0.1.5",
 ]
 kokoro-hip = [
-    "roccoro>=0.1.1",
+    "roccoro>=0.1.5",
 ]
 tiny-voca = [
     "torch>=2.4",
