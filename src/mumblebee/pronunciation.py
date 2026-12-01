@@ -26,6 +26,27 @@ _BUILTIN_TERMS = {term.casefold() for term in DEFAULT_PRONUNCIATIONS}
 _PHONE_VOWELS = frozenset("AIOQWYaiuæɑɐɒɔəɚɛɜɪʊʌᵊᵻ")
 _CHAPTER_MARKER = re.compile(r"^<<<CHAPTER:\s*(.+?)\s*>>>$")
 _WORD = re.compile(r"\b[^\W\d_](?:[^\W\d_]|[-'’](?=[^\W\d_])){2,}\b")
+_INTRAWORD_APOS_RE = re.compile(r"(?<=\w)[\u2018\u2019\u2032\u02bc](?=\w)")
+_PLURAL_POSS_RE = re.compile(r"(?<=\w[sSzZ])\u2019(?=$|[\s,.;:!?)\]])")
+
+
+def normalize_for_misaki(text: str) -> str:
+    """Normalize typographic apostrophes and non-breaking hyphens before Misaki G2P.
+
+    Prevents Misaki from mangling curly-apostrophe contractions (`didn’t` -> `"did"`)
+    and possessives (`Darwin’s` -> `"Darwin ess"`), while preserving paired `‘single quotes’`.
+    """
+    text = text.replace("\u2011", "-")
+    text = _INTRAWORD_APOS_RE.sub("'", text)
+    if "\u2019" in text:
+        def _fix_plural(m: re.Match[str]) -> str:
+            prefix = text[: m.start()]
+            if prefix.count("\u2018") > prefix.count("\u2019"):
+                return m.group(0)
+            return "'"
+
+        text = _PLURAL_POSS_RE.sub(_fix_plural, text)
+    return text
 
 _STOP_CAPS = {
     "The", "In", "For", "This", "That", "These", "Those", "It", "Its", "We", "Our", "They",
@@ -133,12 +154,25 @@ def _syllable_stresses(ipa: str) -> list[str]:
     return stresses
 
 
+def _is_genuinely_ambiguous(entry) -> bool:
+    """Return True only for real content-word heteronyms, not 1-syllable function-word weak forms."""
+    if not isinstance(entry, dict):
+        return False
+    vals = [v for v in set(entry.values()) if isinstance(v, str) and v]
+    if len(vals) < 2:
+        return False
+    if len({phonetic_skeleton(v) for v in vals}) > 1:
+        return True
+    stresses = [tuple(_syllable_stresses(v)) for v in vals]
+    return any(len(s) >= 2 for s in stresses) and len(set(stresses)) > 1
+
+
 def _in_golds_with_inflection(word: str, golds: Container[str]) -> bool:
     w = word.replace("\u2019", "'")
     if w in golds or w.lower() in golds:
         return True
     wl = w.lower()
-    if wl.endswith("'s") and wl[:-2] in golds:
+    if wl.endswith("'s") and (w[:-2] in golds or wl[:-2] in golds):
         return True
     if wl.endswith("ies") and (wl[:-3] + "y") in golds:
         return True
@@ -165,6 +199,7 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
         elif match := _CHAPTER_MARKER.match(line):
             spoken_lines.extend(("", match[1] + ".", ""))
     body = "\n\n".join(" ".join(block.split()) for block in "\n".join(spoken_lines).split("\n\n"))
+    body = normalize_for_misaki(body)
     lexicon = pipe.g2p.lexicon
     golds = lexicon.golds
     silvers = getattr(lexicon, "silvers", {})
@@ -198,7 +233,7 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
         if has_foreign or has_non_gold:
             cand_scores[phrase] = ("multiword", cnt)
 
-    # 3. Silver, out-of-vocabulary and ambiguous terms, including single occurrences.
+    # 3. Silver, out-of-vocabulary, and genuine heteronym terms, including single occurrences.
     word_counts = count_terms(_WORD.finditer(body))
     casefold_counts = Counter()
     for w, cnt in word_counts.items():
@@ -207,35 +242,58 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
             continue
         word = w.replace("’", "'")
         entry = golds.get(word, golds.get(word.lower()))
-        if isinstance(entry, dict) and len(set(entry.values())) > 1:
+        if _is_genuinely_ambiguous(entry):
             cand_scores[w] = ("ambiguous", cnt)
         elif not _in_golds_with_inflection(word, golds):
             category = "silver" if word in silvers or word.lower() in silvers else "non_gold"
             cand_scores[w] = (category, cnt)
 
-    # 4. Repeated technical terms, including entries in the main lexicon.
+    # 3b. Repeated 2-letter ALL-CAPS OOV acronyms (e.g. VR, ML)
+    for w, cnt in count_terms(re.finditer(r"\b[A-Z]{2}\b", body)).items():
+        if w not in cand_scores and cnt >= 2 and w not in golds and w.lower() not in golds:
+            cand_scores[w] = ("non_gold", cnt)
+
+    # 4. Repeated mid-sentence proper names & technical terms, even when present in golds.
+    for w, cnt in count_terms(
+        re.finditer(r"(?<=[a-z,;:\s])\b([A-Z][a-z]{3,})\b(?![\u2019'][A-Za-z])", body)
+    ).items():
+        if w not in cand_scores and w not in _STOP_CAPS and cnt >= 4 and not _in_golds_with_inflection(w.lower(), golds):
+            cand_scores[w] = ("freq_name", cnt)
+
     for w, cnt in word_counts.items():
         if w in cand_scores or w[0].isupper():
             continue
         if len(w) >= 8 and cnt >= 6 and w.endswith(("ous", "osis", "ism", "geny", "tomy", "logy", "morph", "pathy", "phile", "tene")):
             cand_scores[w] = ("domain_term", cnt)
 
-    prio = {"camel": 4, "multiword": 4, "domain_term": 2, "non_gold": 3, "silver": 2, "ambiguous": 1}
+    prio = {"camel": 4, "multiword": 4, "non_gold": 3, "freq_name": 2, "domain_term": 2, "silver": 2, "ambiguous": 1}
+
+    def _rank_key(item: tuple[str, tuple[str, int]]) -> tuple[int, int, int]:
+        _, (cat, cnt) = item
+        eff_cnt = min(cnt, 4) if cat == "ambiguous" else cnt
+        return (eff_cnt * prio[cat], prio[cat], cnt)
+
     ordered = sorted(
         ((term, score) for term, score in cand_scores.items() if term.casefold() not in _BUILTIN_TERMS),
-        key=lambda kv: (kv[1][1] * prio[kv[1][0]], prio[kv[1][0]], kv[1][1]),
+        key=_rank_key,
         reverse=True,
     )
 
     results = []
     seen = set()
+    ambiguous_kept = 0
+    ambiguous_cap = max(12, max_candidates // 8)
     for term, (cat, cnt) in ordered:
         if len(results) >= max_candidates:
             break
+        if cat == "ambiguous" and ambiguous_kept >= ambiguous_cap:
+            continue
         folded = term.casefold()
         if folded in seen:
             continue
         seen.add(folded)
+        if cat == "ambiguous":
+            ambiguous_kept += 1
         start = first_seen[term]
         end = start + len(term)
         left = max(0, start - 64)

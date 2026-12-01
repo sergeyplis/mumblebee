@@ -32,7 +32,7 @@ from tqdm import tqdm
 from .cover import fetch_book_cover
 from .hw import cache_dir, physical_cpu_count, process_running
 from .kokoro_hip import HipNativeKokoroEngine, hip_native_available
-from .pronunciation import DEFAULT_PRONUNCIATIONS
+from .pronunciation import DEFAULT_PRONUNCIATIONS, normalize_for_misaki
 
 if TYPE_CHECKING:
     import onnxruntime as ort
@@ -196,7 +196,7 @@ class _PronunciationOverrides:
         self.entries: dict[str, dict[str, str]] = {}
         spellings = []
         for phrase, value in pronunciations.items():
-            spelling = " ".join(phrase.split())
+            spelling = " ".join(normalize_for_misaki(phrase).split())
             entry = _normalize_pron_entry(value)
             if spelling and entry is not None:
                 self.entries[spelling.casefold()] = entry
@@ -239,6 +239,7 @@ def apply_pronunciations(text: str, pronunciations: _PronunciationTable | None) 
 def clean_markdown(text: str) -> str:
     text = re.sub(r"\*+(.*?)\*+", r"\1", text)
     text = re.sub(r"`+(.*?)`+", r"\1", text)
+    text = normalize_for_misaki(text)
     return re.sub(r"\n+", " ", text).strip()
 
 
@@ -296,7 +297,8 @@ def build_narration_segments(
         )
     segments: list[tuple[str, float]] = []
     if chapter_title and chapter_title.strip():
-        segments.append((pronunciations.apply(_ensure_spoken_stop(chapter_title)), max(0.0, chapter_pause)))
+        clean_title = normalize_for_misaki(chapter_title)
+        segments.append((pronunciations.apply(_ensure_spoken_stop(clean_title)), max(0.0, chapter_pause)))
 
     raw_paragraphs = [clean_markdown(p) for p in body_text.split("\n\n") if p.strip()]
     for p_idx, para in enumerate(raw_paragraphs):

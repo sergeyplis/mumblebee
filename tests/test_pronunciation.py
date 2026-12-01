@@ -5,9 +5,11 @@ import unittest
 from unittest import mock
 
 from mumblebee.pronunciation import (
+    _is_genuinely_ambiguous,
     extract_candidates,
     filter_and_validate_fixes,
     kokoro_ipa_to_standard,
+    normalize_for_misaki,
     phonetic_skeleton,
     run_pronunciation_audit,
     standard_ipa_to_kokoro,
@@ -183,6 +185,54 @@ class TestPronunciationAudit(unittest.TestCase):
         for broken in ("didn", "doesn", "isn", "wasn", "didn\u2019t", "doesn\u2019t", "isn\u2019t", "wasn\u2019t", "company\u2019s"):
             self.assertNotIn(broken, terms)
         self.assertIn("Bucyrus", terms)
+
+    def test_normalize_for_misaki_and_curly_override_matching(self):
+        self.assertEqual(
+            normalize_for_misaki("Darwin\u2019s work didn\u2019t fail customers\u2019 read\u2011write tests."),
+            "Darwin's work didn't fail customers' read-write tests.",
+        )
+        self.assertEqual(normalize_for_misaki("\u2018dogs\u2019"), "\u2018dogs\u2019")
+        segments = build_narration_segments(
+            "Darwin\u2019s finches didn\u2019t vanish.",
+            chapter_title="Darwin\u2019s Chapter",
+            pronunciations={"Darwin\u2019s": {"ipa": "dˈɑɹwɪnz"}},
+        )
+        self.assertEqual(segments[0][0], "[Darwin's](/dˈɑɹwɪnz/) Chapter.")
+        self.assertEqual(segments[1][0], "[Darwin's](/dˈɑɹwɪnz/) finches didn't vanish.")
+
+    def test_ambiguous_filter_skips_function_words_and_keeps_freq_names(self):
+        self.assertFalse(_is_genuinely_ambiguous({"DEFAULT": "ðæt", "DT": "ðˈæt"}))
+        self.assertFalse(_is_genuinely_ambiguous({"DEFAULT": "hæv", "None": "hˈæv"}))
+        self.assertTrue(_is_genuinely_ambiguous({"DEFAULT": "ɹˈɛkəɹd", "VERB": "ɹəkˈɔɹd"}))
+        self.assertTrue(_is_genuinely_ambiguous({"DEFAULT": "lˈIv", "VERB": "lˈɪv"}))
+
+        class _Pipe:
+            g2p = types.SimpleNamespace(
+                lexicon=types.SimpleNamespace(
+                    golds={
+                        "that": {"DEFAULT": "ðæt", "DT": "ðˈæt"},
+                        "have": {"DEFAULT": "hæv", "None": "hˈæv"},
+                        "record": {"DEFAULT": "ɹˈɛkəɹd", "VERB": "ɹəkˈɔɹd"},
+                        "Gehlen": "ʤˈAlən",
+                        "said": "sˈɛd",
+                    }
+                )
+            )
+            def __call__(self, text, **kwargs):
+                return [(None, "tɛst", None)]
+
+        body = (
+            ("that have " * 50)
+            + "said Gehlen. said Gehlen. said Gehlen. said Gehlen. "
+            + "We record the record in VR and VR."
+        )
+        cands = extract_candidates(body, _Pipe(), max_candidates=20)
+        by_term = {c["term"]: c["category"] for c in cands}
+        self.assertNotIn("that", by_term)
+        self.assertNotIn("have", by_term)
+        self.assertEqual(by_term.get("Gehlen"), "freq_name")
+        self.assertEqual(by_term.get("record"), "ambiguous")
+        self.assertEqual(by_term.get("VR"), "non_gold")
 
 
 if __name__ == "__main__":
