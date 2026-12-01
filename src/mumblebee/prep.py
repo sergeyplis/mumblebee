@@ -1253,8 +1253,9 @@ def main(argv: list[str] | None = None, prog: str | None = None, default_tts: st
 
     # Stage 3: Automatic Kokoro pronunciation audit (default on; opt-out or wall-clock timeout safe)
     pron_path = out_path.with_name(f"{args.input.stem}_pronunciations.json")
+    incomplete_audit = cache_dir / "pronunciation_audit_incomplete"
     if not args.no_pronunciation_audit and args.pronunciation_timeout > 0:
-        if args.resume and not args.no_cache and pron_path.is_file():
+        if args.resume and not args.no_cache and pron_path.is_file() and not incomplete_audit.is_file():
             existing_pron = json.loads(pron_path.read_text(encoding="utf-8"))
             print(f"Loaded cached pronunciation overrides: {pron_path} ({len(existing_pron)} entries)", flush=True)
             report_lines.append(f"Pronunciation overrides : {len(existing_pron)} (cached: {pron_path.name})")
@@ -1286,8 +1287,17 @@ def main(argv: list[str] | None = None, prog: str | None = None, default_tts: st
                 print(f"Pronunciation audit skipped ({p_stats['skipped_reason']})", flush=True)
                 report_lines.append(f"Pronunciation audit     : skipped ({p_stats['skipped_reason']})")
             else:
+                audit_problems = []
+                if p_stats["timed_out"]:
+                    audit_problems.append("timed out")
+                if p_stats["invalid_batches"]:
+                    audit_problems.append(f"{p_stats['invalid_batches']} invalid response batch(es)")
+                if audit_problems:
+                    incomplete_audit.touch()
                 pron_path.write_text(json.dumps(overrides, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                t_note = " [TIMED OUT — partial results kept]" if p_stats.get("timed_out") else ""
+                if not audit_problems:
+                    incomplete_audit.unlink(missing_ok=True)
+                t_note = f" [Partial audit: {', '.join(audit_problems)}]" if audit_problems else ""
                 print(
                     f"Pronunciation audit done in {p_stats['elapsed_s']:.1f}s: "
                     f"{p_stats['fixes']} override(s) from {p_stats['candidates']} candidates -> {pron_path}{t_note}",
@@ -1301,6 +1311,8 @@ def main(argv: list[str] | None = None, prog: str | None = None, default_tts: st
                     val = entry.get("ipa") or entry.get("respell") or ""
                     kind = "ipa" if "ipa" in entry else "respell"
                     report_lines.append(f"  [PRON:{kind}] {term} -> {val} ({entry.get('reason', '')})")
+                for term in p_stats["needs_review"]:
+                    report_lines.append(f"  [PRON:review] {term} has multiple occurrences and may need different readings")
 
     dt_s2 = time.perf_counter() - t_s2
     report_lines += [

@@ -8,6 +8,7 @@ a build), and validates every phoneme against Kokoro's exact vocabulary.
 """
 
 from collections import Counter
+from collections.abc import Container, Iterable
 import concurrent.futures as cf
 import json
 from pathlib import Path
@@ -16,6 +17,36 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+DEFAULT_PRONUNCIATIONS: dict[str, dict[str, str]] = {
+    "Los Angeles": {"ipa": "lˌɔs ˈænʤələs"},
+    "tabu": {"ipa": "təbˈu"},
+}
+_BUILTIN_TERMS = {term.casefold() for term in DEFAULT_PRONUNCIATIONS}
+_PHONE_VOWELS = frozenset("AIOQWYaiuæɑɐɒɔəɚɛɜɪʊʌᵊᵻ")
+_CHAPTER_MARKER = re.compile(r"^<<<CHAPTER:\s*(.+?)\s*>>>$")
+_WORD = re.compile(r"\b[^\W\d_](?:[^\W\d_]|[-'’](?=[^\W\d_])){2,}\b")
+_INTRAWORD_APOS_RE = re.compile(r"(?<=\w)[\u2018\u2019\u2032\u02bc](?=\w)")
+_PLURAL_POSS_RE = re.compile(r"(?<=\w[sSzZ])\u2019(?=$|[\s,.;:!?)\]])")
+
+
+def normalize_for_misaki(text: str) -> str:
+    """Normalize typographic apostrophes and non-breaking hyphens before Misaki G2P.
+
+    Prevents Misaki from mangling curly-apostrophe contractions (`didn’t` -> `"did"`)
+    and possessives (`Darwin’s` -> `"Darwin ess"`), while preserving paired `‘single quotes’`.
+    """
+    text = text.replace("\u2011", "-")
+    text = _INTRAWORD_APOS_RE.sub("'", text)
+    if "\u2019" in text:
+        def _fix_plural(m: re.Match[str]) -> str:
+            prefix = text[: m.start()]
+            if prefix.count("\u2018") > prefix.count("\u2019"):
+                return m.group(0)
+            return "'"
+
+        text = _PLURAL_POSS_RE.sub(_fix_plural, text)
+    return text
 
 _STOP_CAPS = {
     "The", "In", "For", "This", "That", "These", "Those", "It", "Its", "We", "Our", "They",
@@ -110,12 +141,38 @@ def phonetic_skeleton(k_ipa: str) -> str:
     return s
 
 
-def _in_golds_with_inflection(word: str, golds: set[str]) -> bool:
+def _syllable_stresses(ipa: str) -> list[str]:
+    """Associate each stress mark with its vowel in either IPA notation."""
+    stresses = []
+    stress = ""
+    for phone in ipa:
+        if phone in "ˈˌ":
+            stress = phone
+        elif phone in _PHONE_VOWELS:
+            stresses.append(stress)
+            stress = ""
+    return stresses
+
+
+def _is_genuinely_ambiguous(entry) -> bool:
+    """Return True only for real content-word heteronyms, not 1-syllable function-word weak forms."""
+    if not isinstance(entry, dict):
+        return False
+    vals = [v for v in set(entry.values()) if isinstance(v, str) and v]
+    if len(vals) < 2:
+        return False
+    if len({phonetic_skeleton(v) for v in vals}) > 1:
+        return True
+    stresses = [tuple(_syllable_stresses(v)) for v in vals]
+    return any(len(s) >= 2 for s in stresses) and len(set(stresses)) > 1
+
+
+def _in_golds_with_inflection(word: str, golds: Container[str]) -> bool:
     w = word.replace("\u2019", "'")
     if w in golds or w.lower() in golds:
         return True
     wl = w.lower()
-    if wl.endswith("'s") and wl[:-2] in golds:
+    if wl.endswith("'s") and (w[:-2] in golds or wl[:-2] in golds):
         return True
     if wl.endswith("ies") and (wl[:-3] + "y") in golds:
         return True
@@ -134,32 +191,40 @@ def _in_golds_with_inflection(word: str, golds: set[str]) -> bool:
 
 def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]:
     """Deterministically find OOV words, foreign/multi-word proper nouns, CamelCase, and key domain terms."""
-    body = "\n".join(ln for ln in text.splitlines() if not ln.strip().startswith("<<<"))
-    golds = set(pipe.g2p.lexicon.golds.keys())
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n\n+", body) if s.strip()]
+    spoken_lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("<<<"):
+            spoken_lines.append(line)
+        elif match := _CHAPTER_MARKER.match(line):
+            spoken_lines.extend(("", match[1] + ".", ""))
+    body = "\n\n".join(" ".join(block.split()) for block in "\n".join(spoken_lines).split("\n\n"))
+    body = normalize_for_misaki(body)
+    lexicon = pipe.g2p.lexicon
+    golds = lexicon.golds
+    silvers = getattr(lexicon, "silvers", {})
+    first_seen: dict[str, int] = {}
 
-    def find_snippet(term: str) -> str:
-        pat = re.compile(rf"\b{re.escape(term)}\b")
-        for s in sentences:
-            m = pat.search(s)
-            if m:
-                start = max(0, m.start() - 45)
-                end = min(len(s), m.end() + 45)
-                return s[start:end].replace("\n", " ")
-        return ""
+    def count_terms(matches: Iterable[re.Match[str]]) -> Counter[str]:
+        counts = Counter()
+        for match in matches:
+            term = match[0]
+            counts[term] += 1
+            first_seen.setdefault(term, match.start())
+        return counts
 
     cand_scores: dict[str, tuple[str, int]] = {}
 
     # 1. CamelCase / internal-cap compounds (e.g. ForAllTokens; skip Mc/Mac surnames like McCarthy)
-    for w, cnt in Counter(re.findall(r"\b[A-Za-z]*[a-z][A-Z][A-Za-z]*\b", body)).items():
+    for w, cnt in count_terms(re.finditer(r"\b[A-Za-z]*[a-z][A-Z][A-Za-z]*\b", body)).items():
         if w not in _KNOWN_CAMEL_OK and not re.match(r"^(?:Mc|Mac|De|La|Le|Di|Du|O')[A-Z]", w):
             cand_scores[w] = ("camel", cnt)
 
     # 2. Multi-word capitalized phrases with foreign particles or non-gold words
     mw_re = re.compile(
-        r"\b([A-Z][a-zA-Z'’-]+(?:\s+(?:(?:de|del|la|le|da|di|du|van|von|y|el|al)\s+)?[A-Z][a-zA-Z'’-]+){1,2})\b"
+        r"\b[A-Z][a-zA-Z'’-]+(?: +(?:(?:de|del|la|le|da|di|du|van|von|y|el|al) +)?[A-Z][a-zA-Z'’-]+){1,2}\b"
     )
-    for phrase, cnt in Counter(m.group(1) for m in mw_re.finditer(body)).items():
+    for phrase, cnt in count_terms(mw_re.finditer(body)).items():
         words = phrase.split()
         if words[0] in _STOP_CAPS or words[-1] in _STOP_CAPS:
             continue
@@ -168,18 +233,31 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
         if has_foreign or has_non_gold:
             cand_scores[phrase] = ("multiword", cnt)
 
-    # 3. Single words missing from misaki's gold lexicon (OOV / silver / espeak fallback)
-    # Keep internal straight/curly apostrophes attached so contractions (didn’t, doesn’t) aren't split.
-    word_counts = Counter(re.findall(r"\b[A-Za-z](?:[a-zA-Z-]|['\u2019](?=[A-Za-z])){2,}\b", body))
+    # 3. Silver, out-of-vocabulary, and genuine heteronym terms, including single occurrences.
+    word_counts = count_terms(_WORD.finditer(body))
+    casefold_counts = Counter()
     for w, cnt in word_counts.items():
-        if w in cand_scores or _in_golds_with_inflection(w, golds):
+        casefold_counts[w.casefold()] += cnt
+        if w in cand_scores:
             continue
-        if cnt >= 2 or (w[0].isupper() and cnt >= 1 and len(w) >= 4):
+        word = w.replace("’", "'")
+        entry = golds.get(word, golds.get(word.lower()))
+        if _is_genuinely_ambiguous(entry):
+            cand_scores[w] = ("ambiguous", cnt)
+        elif not _in_golds_with_inflection(word, golds):
+            category = "silver" if word in silvers or word.lower() in silvers else "non_gold"
+            cand_scores[w] = (category, cnt)
+
+    # 3b. Repeated 2-letter ALL-CAPS OOV acronyms (e.g. VR, ML)
+    for w, cnt in count_terms(re.finditer(r"\b[A-Z]{2}\b", body)).items():
+        if w not in cand_scores and cnt >= 2 and w not in golds and w.lower() not in golds:
             cand_scores[w] = ("non_gold", cnt)
 
-    # 4. High-frequency mid-sentence proper surnames & technical domain words even if in golds
-    for w, cnt in Counter(re.findall(r"(?<=[a-z,;:\s])\b([A-Z][a-z]{3,})\b(?![\u2019'][A-Za-z])", body)).items():
-        if w not in cand_scores and w not in _STOP_CAPS and cnt >= 4 and w.lower() not in golds:
+    # 4. Repeated mid-sentence proper names & technical terms, even when present in golds.
+    for w, cnt in count_terms(
+        re.finditer(r"(?<=[a-z,;:\s])\b([A-Z][a-z]{3,})\b(?![\u2019'][A-Za-z])", body)
+    ).items():
+        if w not in cand_scores and w not in _STOP_CAPS and cnt >= 4 and not _in_golds_with_inflection(w.lower(), golds):
             cand_scores[w] = ("freq_name", cnt)
 
     for w, cnt in word_counts.items():
@@ -188,32 +266,83 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
         if len(w) >= 8 and cnt >= 6 and w.endswith(("ous", "osis", "ism", "geny", "tomy", "logy", "morph", "pathy", "phile", "tene")):
             cand_scores[w] = ("domain_term", cnt)
 
-    prio = {"camel": 4, "multiword": 3, "freq_name": 2, "domain_term": 2, "non_gold": 1}
+    prio = {"camel": 4, "multiword": 4, "non_gold": 3, "freq_name": 2, "domain_term": 2, "silver": 2, "ambiguous": 1}
+
+    def _rank_key(item: tuple[str, tuple[str, int]]) -> tuple[int, int, int]:
+        _, (cat, cnt) = item
+        eff_cnt = min(cnt, 4) if cat == "ambiguous" else cnt
+        return (eff_cnt * prio[cat], prio[cat], cnt)
+
     ordered = sorted(
-        cand_scores.items(),
-        key=lambda kv: (kv[1][1] * prio[kv[1][0]], prio[kv[1][0]], kv[1][1]),
+        ((term, score) for term, score in cand_scores.items() if term.casefold() not in _BUILTIN_TERMS),
+        key=_rank_key,
         reverse=True,
-    )[:max_candidates]
+    )
 
     results = []
+    seen = set()
+    ambiguous_kept = 0
+    ambiguous_cap = max(12, max_candidates // 8)
     for term, (cat, cnt) in ordered:
-        if hasattr(pipe, "phonemize_batch"):
-            ipa = " ".join(pipe.phonemize_batch(term)).strip()
-        else:
-            ipa = " ".join(ph for _, ph, _ in pipe(term, voice="af_heart")).strip()
-        if not ipa:
+        if len(results) >= max_candidates:
+            break
+        if cat == "ambiguous" and ambiguous_kept >= ambiguous_cap:
             continue
+        folded = term.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        if cat == "ambiguous":
+            ambiguous_kept += 1
+        start = first_seen[term]
+        end = start + len(term)
+        left = max(0, start - 64)
+        left = max(left, body.rfind("\n", left, start) + 1)
+        right = min(end + 64, len(body))
+        while left < start and left and not body[left - 1].isspace():
+            left += 1
+        while right > end and right < len(body) and not body[right].isspace():
+            right -= 1
+        snippet = body[left:right].split("\n", 1)[0].replace("\n", " ")
+        ipa = _contextual_phones(pipe.g2p, snippet, start - left, term)
+        if ipa is None:
+            if hasattr(pipe, "phonemize_batch"):
+                ipa = " ".join(pipe.phonemize_batch(term)).strip()
+            else:
+                ipa = " ".join(ph for _, ph, _ in pipe(term, voice="af_heart")).strip()
         results.append(
             {
                 "term": term,
                 "category": cat,
-                "count": cnt,
+                "count": casefold_counts.get(folded, cnt),
                 "kokoro_ipa": ipa,
                 "std_ipa": kokoro_ipa_to_standard(ipa),
-                "snippet": find_snippet(term),
+                "snippet": snippet,
             }
         )
     return results
+
+
+def _contextual_phones(g2p, snippet: str, start: int, term: str) -> str | None:
+    if not callable(g2p):
+        return None
+    # Misaki preserves each token's text and following whitespace. An exact span
+    # match lets us distinguish a dropped word from an unaligned tokenization.
+    _, tokens = g2p(snippet)
+    end = start + len(term)
+    pos = 0
+    matched = []
+    for token in tokens:
+        token_end = pos + len(token.text)
+        if pos >= end:
+            break
+        if pos >= start and token_end <= end:
+            matched.append(token)
+        pos = token_end + len(token.whitespace)
+    spelled = "".join(token.text + token.whitespace for token in matched).rstrip()
+    if spelled != term:
+        return None
+    return "".join((token.phonemes or "") + token.whitespace for token in matched).strip()
 
 
 def filter_and_validate_fixes(
@@ -239,7 +368,10 @@ def filter_and_validate_fixes(
             norm_ipa, missing = standard_ipa_to_kokoro(fix, vocab)
             if missing or not norm_ipa:
                 continue
-            if phonetic_skeleton(norm_ipa) == phonetic_skeleton(old_ipa):
+            old_stress = _syllable_stresses(old_ipa)
+            if phonetic_skeleton(norm_ipa) == phonetic_skeleton(old_ipa) and (
+                len(old_stress) < 2 or old_stress == _syllable_stresses(norm_ipa)
+            ):
                 continue
             overrides[term] = {"ipa": norm_ipa, "reason": reason}
         elif ftype == "respell":
@@ -272,6 +404,8 @@ def run_pronunciation_audit(
         "timed_out": False,
         "skipped_reason": None,
         "elapsed_s": 0.0,
+        "invalid_batches": 0,
+        "needs_review": [],
     }
 
     pipe = None
@@ -279,10 +413,8 @@ def run_pronunciation_audit(
     try:
         from .kokoro_hip import MisakiG2P, load_kokoro_vocab
 
-        # Prefer torch-free MisakiG2P when misaki is installed (unless tests patched kokoro)
-        if "kokoro" not in sys.modules:
-            pipe = MisakiG2P(lang_code="a")
-            vocab = set(load_kokoro_vocab().keys())
+        pipe = MisakiG2P(lang_code="a")
+        vocab = set(load_kokoro_vocab())
     except Exception:
         pipe = None
 
@@ -311,7 +443,8 @@ def run_pronunciation_audit(
         return {}, stats
 
     sys_prompt = """You are a meticulous American-English audiobook pronunciation editor auditing a TTS engine.
-You will be given a list of book terms with the EXACT standard IPA pronunciation (`current_ipa`) that the TTS engine currently produces.
+You will be given book terms with the engine's current pronunciation in IPA and an excerpt of the text.
+A pronunciation marked "missing" means the engine dropped the term.
 
 TASK:
 Inspect EVERY term and its `current_ipa`. Return ONLY terms where `current_ipa` is CLEARLY WRONG, MANGLED, or AWKWARD for an educated American English audiobook listener.
@@ -337,12 +470,13 @@ STRICT RULES:
 
     batches = [candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)]
 
-    def _audit_batch(batch: list[dict]) -> tuple[list[dict], bool]:
+    def _audit_batch(batch: list[dict]) -> tuple[list[dict], str]:
         remaining = deadline - time.monotonic()
         if remaining < 5.0:
-            return [], True
+            return [], "timeout"
         lines = [
-            f"- {c['term']} (x{c['count']}, {c['category']}) | current_ipa: `/{c['std_ipa']}/` | ctx: {c['snippet']}"
+            f"- {c['term']} (x{c['count']}, {c['category']}) | "
+            f"current_ipa: {('/' + c['std_ipa'] + '/') if c['std_ipa'] else 'missing'} | ctx: {c['snippet']}"
             for c in batch
         ]
         user_prompt = f"Book: {book_title}\n\nTerms to audit:\n" + "\n".join(lines)
@@ -362,36 +496,47 @@ STRICT RULES:
         req = urllib.request.Request(api_url, data=payload, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=remaining) as resp:
-                raw = json.loads(resp.read())["choices"][0]["message"]["content"].strip()
+                choice = json.loads(resp.read())["choices"][0]
+                raw = choice["message"]["content"].strip()
         except (TimeoutError, urllib.error.URLError, OSError) as exc:
             print(f"Warning: pronunciation audit timed out / interrupted ({exc}); keeping partial results.", file=sys.stderr)
-            return [], True
+            return [], "timeout"
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return [], "invalid"
+        if choice.get("finish_reason") == "length":
+            return [], "invalid"
         m = re.search(r"\[.*\]", raw, re.DOTALL)
         if m:
             try:
                 items = json.loads(m.group(0))
                 if isinstance(items, list):
-                    return items, False
+                    return items, "ok"
             except json.JSONDecodeError:
                 pass
-        return [], False
+        return [], "invalid"
 
     raw_fixes: list[dict] = []
-    if len(batches) <= 1:
-        for b in batches:
-            items, timed_out = _audit_batch(b)
+
+    def collect(results):
+        for items, status in results:
             raw_fixes.extend(items)
-            if timed_out:
-                stats["timed_out"] = True
+            stats["timed_out"] |= status == "timeout"
+            stats["invalid_batches"] += status == "invalid"
+
+    if len(batches) <= 1:
+        collect(map(_audit_batch, batches))
     else:
         with cf.ThreadPoolExecutor(max_workers=min(3, len(batches))) as ex:
-            for items, timed_out in ex.map(_audit_batch, batches):
-                raw_fixes.extend(items)
-                if timed_out:
-                    stats["timed_out"] = True
+            collect(ex.map(_audit_batch, batches))
 
     cand_map = {c["term"]: c for c in candidates}
     overrides = filter_and_validate_fixes(raw_fixes, cand_map, vocab)
+    for term in list(overrides):
+        candidate = cand_map[term]
+        if candidate["category"] == "ambiguous" and candidate["count"] > 1:
+            # Applying one occurrence's reading to every occurrence can change its meaning.
+            overrides.pop(term)
+            stats["needs_review"].append(term)
     stats["fixes"] = len(overrides)
     stats["elapsed_s"] = round(time.monotonic() - t0, 2)
     return overrides, stats

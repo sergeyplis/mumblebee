@@ -8,6 +8,7 @@ Vorbis metadata tags, and auto-fetches cover.png.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import concurrent.futures as cf
 import json
 import os
@@ -31,6 +32,7 @@ from tqdm import tqdm
 from .cover import fetch_book_cover
 from .hw import cache_dir, physical_cpu_count, process_running
 from .kokoro_hip import HipNativeKokoroEngine, hip_native_available
+from .pronunciation import DEFAULT_PRONUNCIATIONS, normalize_for_misaki
 
 if TYPE_CHECKING:
     import onnxruntime as ort
@@ -139,15 +141,17 @@ def _is_standalone_heading_or_attrib(para: str) -> bool:
     return False
 
 
-DEFAULT_PRONUNCIATIONS: dict[str, dict[str, str]] = {
-    "Los Angeles": {"ipa": "lˌɔs ˈænʤələs"},
-}
+_PronunciationTable = Mapping[str, str | Mapping[str, str]]
+_INLINE_FEATURE = re.compile(r"\[[^\[\]\n]+\]\((?P<feature>[^)\n]*)\)")
+_SENTENCE_SPAN = re.compile(r"\S.*?(?:(?<=[.!?])(?=\s)|$)", re.DOTALL)
+_WORD_SPAN = re.compile(r"\S+")
+_MISAKI_PHONE_ALIASES = str.maketrans({"ɾ": "T", "ʔ": "t"})
 
 
 def _normalize_pron_entry(val) -> dict[str, str] | None:
     if isinstance(val, str) and val.strip():
         return {"ipa": val.strip().strip("/")}
-    if isinstance(val, dict):
+    if isinstance(val, Mapping):
         if isinstance(val.get("ipa"), str) and val["ipa"].strip():
             return {"ipa": val["ipa"].strip().strip("/")}
         if isinstance(val.get("respell"), str) and val["respell"].strip():
@@ -181,55 +185,90 @@ def load_pronunciations(
                     continue
                 entry = _normalize_pron_entry(v)
                 if entry is not None:
+                    # Keep file precedence when a later file reuses an earlier spelling.
+                    table.pop(k.strip(), None)
                     table[k.strip()] = entry
     return table
 
 
-def apply_pronunciations(text: str, pronunciations: dict[str, str | dict[str, str]] | None) -> str:
-    """Apply misaki inline IPA overrides ([Word](/ipa/)) and plain-text respellings (e.g. CamelCase)."""
-    if not pronunciations or not text:
-        return text
-    # Longest phrases first so multi-word names match before single words
-    for phrase in sorted(pronunciations, key=len, reverse=True):
-        entry = _normalize_pron_entry(pronunciations[phrase])
-        if entry is None:
-            continue
-        pattern = re.compile(rf"(?<!\[)\b{re.escape(phrase)}\b(?!\]\(/)" , re.IGNORECASE)
-        if "ipa" in entry:
+class _PronunciationOverrides:
+    def __init__(self, pronunciations: _PronunciationTable):
+        self.entries: dict[str, dict[str, str]] = {}
+        spellings = []
+        for phrase, value in pronunciations.items():
+            spelling = " ".join(normalize_for_misaki(phrase).split())
+            entry = _normalize_pron_entry(value)
+            if spelling and entry is not None:
+                self.entries[spelling.casefold()] = entry
+                spellings.append(spelling)
+        phrases = [
+            r"[^\S\n]+".join(map(re.escape, phrase.split()))
+            for phrase in sorted(spellings, key=len, reverse=True)
+        ]
+        pattern = _INLINE_FEATURE.pattern
+        if phrases:
+            pattern += r"|(?<!\w)(?:" + "|".join(phrases) + r")(?!\w)"
+        self.pattern = re.compile(pattern, re.IGNORECASE)
+
+    def apply(self, text: str) -> str:
+        if not self.entries:
+            return text
+
+        def replace(match: re.Match[str]) -> str:
+            original = match[0]
+            if match["feature"] is not None:
+                return original
+            entry = self.entries.get(" ".join(original.casefold().split()))
+            if entry is None:
+                return original
+            if "respell" in entry:
+                return entry["respell"]
             ipa = entry["ipa"]
-            text = pattern.sub(lambda m, _ipa=ipa: f"[{m.group(0)}](/{_ipa}/)", text)
-        elif "respell" in entry:
-            respell = entry["respell"]
-            text = pattern.sub(lambda _m, _r=respell: _r, text)
-    return text
+            if not ipa or re.search(r"[/)\r\n]", ipa) or "[" in original or "]" in original:
+                raise RuntimeError(f"Invalid Kokoro pronunciation for {original!r}: {ipa!r}")
+            return f"[{original}](/{ipa}/)"
+
+        return self.pattern.sub(replace, text)
+
+
+def apply_pronunciations(text: str, pronunciations: _PronunciationTable | None) -> str:
+    """Apply the longest matching override once, preserving existing Misaki markup."""
+    return _PronunciationOverrides(pronunciations).apply(text) if pronunciations else text
 
 
 def clean_markdown(text: str) -> str:
     text = re.sub(r"\*+(.*?)\*+", r"\1", text)
     text = re.sub(r"`+(.*?)`+", r"\1", text)
+    text = normalize_for_misaki(text)
     return re.sub(r"\n+", " ", text).strip()
 
 
-def split_long_paragraph(paragraph: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
+def split_long_paragraph(
+    paragraph: str, max_chars: int = MAX_CHUNK_CHARS, *, protected: re.Pattern[str] = _INLINE_FEATURE
+) -> list[str]:
     if len(paragraph) <= max_chars:
         return [paragraph]
 
-    sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+    # Hide punctuation and spaces inside overrides while keeping offsets in the original text.
+    masked = protected.sub(lambda match: "\0" * len(match[0]), paragraph)
     chunks = []
     current = ""
 
-    for sentence in sentences:
-        pieces = [sentence] if len(sentence) <= max_chars else re.findall(r"\S+(?:\s+|$)", sentence)
-        for piece in pieces:
-            piece = piece.strip()
-            if not piece:
-                continue
+    for sentence in _SENTENCE_SPAN.finditer(masked):
+        start, end = sentence.span()
+        pieces = (sentence,) if end - start <= max_chars else _WORD_SPAN.finditer(masked, start, end)
+        for span in pieces:
+            piece = paragraph[span.start() : span.end()].strip()
             candidate = f"{current} {piece}".strip()
             if current and len(candidate) > max_chars:
                 chunks.append(current)
                 current = piece
             else:
                 current = candidate
+            if len(piece) > max_chars and "\0" in span[0]:
+                # A single override can exceed the soft character limit.
+                chunks.append(current)
+                current = ""
             while len(current) > max_chars:
                 chunks.append(current[:max_chars])
                 current = current[max_chars:]
@@ -238,9 +277,9 @@ def split_long_paragraph(paragraph: str, max_chars: int = MAX_CHUNK_CHARS) -> li
     return chunks
 
 
-def split_text(text: str) -> list[str]:
+def split_text(text: str, *, protected: re.Pattern[str] = _INLINE_FEATURE) -> list[str]:
     raw_paragraphs = [clean_markdown(p) for p in text.split("\n\n") if p.strip()]
-    return [chunk for paragraph in raw_paragraphs for chunk in split_long_paragraph(paragraph)]
+    return [chunk for paragraph in raw_paragraphs for chunk in split_long_paragraph(paragraph, protected=protected)]
 
 
 def build_narration_segments(
@@ -249,25 +288,56 @@ def build_narration_segments(
     chapter_pause: float = 1.2,
     heading_pause: float = 0.7,
     paragraph_pause: float = 0.45,
-    pronunciations: dict[str, str] | None = None,
+    pronunciations: _PronunciationTable | _PronunciationOverrides | None = None,
 ) -> list[tuple[str, float]]:
     """Return [(chunk_text, trailing_pause_seconds), ...] preserving chapter, heading, and paragraph beats."""
-    pron = DEFAULT_PRONUNCIATIONS if pronunciations is None else pronunciations
+    if not isinstance(pronunciations, _PronunciationOverrides):
+        pronunciations = _PronunciationOverrides(
+            DEFAULT_PRONUNCIATIONS if pronunciations is None else pronunciations
+        )
     segments: list[tuple[str, float]] = []
     if chapter_title and chapter_title.strip():
-        segments.append((apply_pronunciations(_ensure_spoken_stop(chapter_title), pron), max(0.0, chapter_pause)))
+        clean_title = normalize_for_misaki(chapter_title)
+        segments.append((pronunciations.apply(_ensure_spoken_stop(clean_title)), max(0.0, chapter_pause)))
 
     raw_paragraphs = [clean_markdown(p) for p in body_text.split("\n\n") if p.strip()]
     for p_idx, para in enumerate(raw_paragraphs):
         is_last_para = p_idx == len(raw_paragraphs) - 1
         is_heading = _is_standalone_heading_or_attrib(para)
         spoken_para = _ensure_spoken_stop(para) if is_heading else para
-        sub_chunks = split_long_paragraph(spoken_para)
+        sub_chunks = split_long_paragraph(spoken_para, protected=pronunciations.pattern)
         pause = 0.0 if is_last_para else (max(0.0, heading_pause) if is_heading else max(0.0, paragraph_pause))
         for c_idx, chunk in enumerate(sub_chunks):
-            segments.append((apply_pronunciations(chunk, pron), pause if c_idx == len(sub_chunks) - 1 else 0.0))
+            segments.append((pronunciations.apply(chunk), pause if c_idx == len(sub_chunks) - 1 else 0.0))
 
     return segments
+
+
+def _phonemize_checked(engine, text: str, *, check_overrides: bool) -> list[str]:
+    phonemes = engine.phonemize_batch(text)
+    if not check_overrides or "](/" not in text:
+        return phonemes
+
+    chunk_index = 0
+    cursor = 0
+    for match in _INLINE_FEATURE.finditer(text):
+        feature = match["feature"]
+        if not (feature.startswith("/") and feature.endswith("/")):
+            continue
+        expected = feature.strip("/").translate(_MISAKI_PHONE_ALIASES)
+        missing = sorted(set(expected).difference(engine.vocab))
+        if missing or not expected.strip():
+            raise RuntimeError(f"Invalid Kokoro pronunciation {match[0]!r} (unsupported phones: {missing})")
+        while chunk_index < len(phonemes):
+            start = phonemes[chunk_index].find(expected, cursor)
+            if start != -1:
+                cursor = start + len(expected)
+                break
+            chunk_index += 1
+            cursor = 0
+        else:
+            raise RuntimeError(f"Kokoro phonemizer did not preserve the pronunciation {match[0]!r}")
+    return phonemes
 
 
 def make_batches(paragraphs: list[str], chunks_per_file: int, max_chars_per_file: int) -> list[list[str]]:
@@ -628,6 +698,8 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
 
     book_meta, chapter_entries = parse_chaptered_book(text)
     use_chapters = bool(chapter_entries) and (args.by_chapter or not args.no_chapters)
+    pronunciations = _PronunciationOverrides(load_pronunciations(args.pronunciations, book_input_path=input_path))
+    check_overrides = args.lang.lower() in {"a", "b", "en-us", "en-gb"}
 
     book_title = args.title or book_meta.get("title") or input_path.stem
     album_name = args.album or book_meta.get("title") or input_path.stem
@@ -648,7 +720,7 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
             + f") -> {book_dir} [backend={engine.backend}, voice={args.voice}]"
         )
     else:
-        paragraphs = split_text(text)
+        paragraphs = split_text(text, protected=pronunciations.pattern)
         if not paragraphs:
             print(f"Error: {input_path} contains no readable text.", file=sys.stderr)
             return False
@@ -691,7 +763,6 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
             except Exception as exc:
                 print(f"Cover lookup skipped ({exc})", flush=True)
 
-    pronunciations = load_pronunciations(args.pronunciations, book_input_path=input_path)
     t_book0 = time.perf_counter()
     total_audio_s = 0.0
 
@@ -720,7 +791,7 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
         phonemes_list: list[str] = []
         pauses_list: list[float] = []
         for chunk_text, pause_after in segments:
-            sub_ps = engine.phonemize_batch(chunk_text)
+            sub_ps = _phonemize_checked(engine, chunk_text, check_overrides=check_overrides)
             for s_idx, ps in enumerate(sub_ps):
                 phonemes_list.append(ps)
                 pauses_list.append(pause_after if s_idx == len(sub_ps) - 1 else 0.0)
