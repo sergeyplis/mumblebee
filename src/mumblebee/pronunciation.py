@@ -39,7 +39,7 @@ _BOOK_ABBREV_NUMS = (
     (re.compile(r"\bSec\.\s*(?=\d|[IVX]+\b)"), "Section "),
 )
 _AMP_ACRONYMS = (
-    (re.compile(r"\bAT&T\b"), "ay tee and tee"),
+    (re.compile(r"\bAT&T\b"), "eh tee and tee"),
     (re.compile(r"\bS&P\b"), "S and P"),
 )
 
