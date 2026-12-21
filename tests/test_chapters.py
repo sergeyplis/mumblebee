@@ -1,12 +1,17 @@
+import numpy as np
 import unittest
 
 from mumblebee.tts_kokoro import (
+    SAMPLE_RATE,
+    _intra_paragraph_pause,
     apply_pronunciations,
     build_atempo_chain,
     build_narration_segments,
     parse_chaptered_book,
     slugify_chapter,
+    split_long_paragraph,
     strip_duplicate_chapter_heading,
+    trim_chunk_silence,
 )
 
 
@@ -74,6 +79,51 @@ class TestChapterAndAudioUtils(unittest.TestCase):
         self.assertEqual(out, "University of California at [Los Angeles](/lˌɔs ˈænʤələs/).")
         # Idempotent if already overridden
         self.assertEqual(apply_pronunciations(out, {"Los Angeles": "lˌɔs ˈænʤələs"}), out)
+
+    def test_split_long_paragraph_respects_quotes_abbrevs_and_clauses(self):
+        # Closing quote after period must break sentences cleanly (not merge into word-chopped blob)
+        quoted = (
+            "Dr. Smith wrote, \u201c" + ("clear prose " * 25).strip() + ".\u201d "
+            + ("Then the next sentence continued smoothly " * 7).strip() + "."
+        )
+        chunks = split_long_paragraph(quoted, max_chars=400)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(chunks[0].endswith(".\u201d"))
+        self.assertTrue(chunks[1].startswith("Then the next sentence"))
+
+        # Single long sentence must split at a comma/clause boundary, never mid-noun-phrase
+        clause_sent = (
+            "In the earliest days of the disk drive industry, "
+            + ("engineers carefully evaluated the capacity of each new magnetic platter, " * 3).strip()
+            + " and they eventually delivered a dramatically smaller product."
+        )
+        c_chunks = split_long_paragraph(clause_sent, max_chars=220)
+        self.assertGreater(len(c_chunks), 1)
+        for ch in c_chunks[:-1]:
+            self.assertTrue(ch.endswith((",", ";", ":", "\u2014", "\u2013", ".")), repr(ch[-40:]))
+
+    def test_build_narration_segments_full_paragraph_mode(self):
+        long_para = ("This is a long sentence inside a single paragraph. " * 15).strip()
+        segs = build_narration_segments(long_para, max_chunk_chars=None)
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0][0], long_para)
+
+    def test_trim_chunk_silence_and_intra_paragraph_pause(self):
+        lead = np.zeros(int(0.32 * SAMPLE_RATE), dtype=np.float32)
+        speech = 0.2 * np.sin(np.linspace(0, 200 * np.pi, int(0.50 * SAMPLE_RATE), dtype=np.float32))
+        trail = np.zeros(int(0.52 * SAMPLE_RATE), dtype=np.float32)
+        raw = np.concatenate([lead, speech, trail])
+        trimmed = trim_chunk_silence(raw, SAMPLE_RATE, rms_threshold=0.002, pad_ms=40.0)
+        # Should preserve ~0.50s speech + ~0.08s guard margin (removing ~0.76s dead silence)
+        self.assertGreater(trimmed.size, int(0.52 * SAMPLE_RATE))
+        self.assertLess(trimmed.size, int(0.65 * SAMPLE_RATE))
+        # All-silent chunk trims cleanly to empty
+        self.assertEqual(trim_chunk_silence(np.zeros(SAMPLE_RATE, dtype=np.float32)).size, 0)
+        # Intra-paragraph pause scaling
+        self.assertEqual(_intra_paragraph_pause("həlˈO."), 0.28)
+        self.assertEqual(_intra_paragraph_pause("həlˈO.\u201d"), 0.28)
+        self.assertEqual(_intra_paragraph_pause("həlˈO,"), 0.10)
+        self.assertEqual(_intra_paragraph_pause("həlˈO"), 0.0)
 
 
 if __name__ == "__main__":
