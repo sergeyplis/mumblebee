@@ -28,13 +28,29 @@ _CHAPTER_MARKER = re.compile(r"^<<<CHAPTER:\s*(.+?)\s*>>>$")
 _WORD = re.compile(r"\b[^\W\d_](?:[^\W\d_]|[-'’](?=[^\W\d_])){2,}\b")
 _INTRAWORD_APOS_RE = re.compile(r"(?<=\w)[\u2018\u2019\u2032\u02bc](?=\w)")
 _PLURAL_POSS_RE = re.compile(r"(?<=\w[sSzZ])\u2019(?=$|[\s,.;:!?)\]])")
+_CURRENCY_SCALE_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*([KMBT])\b(?![A-Za-z0-9])")
+_SCALE_WORDS = {"K": "thousand", "M": "million", "B": "billion", "T": "trillion"}
+_NUM_RANGE_RE = re.compile(r"(?<!\w)(\d+(?:\.\d+)?)\s*[\u2013\u2014]\s*(\d+(?:\.\d+)?%?)")
+_BOOK_ABBREV_NUMS = (
+    (re.compile(r"\bpp\.\s*(?=\d)"), "pages "),
+    (re.compile(r"\bp\.\s*(?=\d)"), "page "),
+    (re.compile(r"\bVol\.\s*(?=\d|[IVX]+\b)"), "Volume "),
+    (re.compile(r"\bCh\.\s*(?=\d|[IVX]+\b)"), "Chapter "),
+    (re.compile(r"\bSec\.\s*(?=\d|[IVX]+\b)"), "Section "),
+)
+_AMP_ACRONYMS = (
+    (re.compile(r"\bAT&T\b"), "ay tee and tee"),
+    (re.compile(r"\bS&P\b"), "S and P"),
+)
 
 
 def normalize_for_misaki(text: str) -> str:
-    """Normalize typographic apostrophes and non-breaking hyphens before Misaki G2P.
+    """Normalize typographic apostrophes, hyphens, currency/ranges, and book abbreviations for Misaki G2P.
 
-    Prevents Misaki from mangling curly-apostrophe contractions (`didn’t` -> `"did"`)
-    and possessives (`Darwin’s` -> `"Darwin ess"`), while preserving paired `‘single quotes’`.
+    Prevents Misaki from mangling curly-apostrophe contractions (`didn’t` -> `"did"`),
+    possessives (`Darwin’s` -> `"Darwin ess"`), currency shorthand (`$10M` -> `"ten dollars M"`),
+    numeric ranges (`1952–1956` -> `"nineteen hundred fifty-two..."`), and `AT&T` (`"at and T"`),
+    while preserving paired `‘single quotes’`.
     """
     text = text.replace("\u2011", "-")
     text = _INTRAWORD_APOS_RE.sub("'", text)
@@ -46,6 +62,19 @@ def normalize_for_misaki(text: str) -> str:
             return "'"
 
         text = _PLURAL_POSS_RE.sub(_fix_plural, text)
+    if "$" in text:
+        text = _CURRENCY_SCALE_RE.sub(
+            lambda m: f"{m.group(1)} {_SCALE_WORDS[m.group(2)]} dollars",
+            text,
+        )
+    if "&" in text:
+        for rx, repl in _AMP_ACRONYMS:
+            text = rx.sub(repl, text)
+    if "." in text:
+        for rx, repl in _BOOK_ABBREV_NUMS:
+            text = rx.sub(repl, text)
+    if "\u2013" in text or "\u2014" in text:
+        text = _NUM_RANGE_RE.sub(r"\1 to \2", text)
     return text
 
 _STOP_CAPS = {
@@ -457,6 +486,7 @@ Examples of REAL errors to catch:
 
 STRICT RULES:
 - DO NOT include terms whose `current_ipa` is already natural and accurate in American English!
+- DO NOT override standard abbreviations (`Inc`, `Ltd`, `Co`, `Corp`, `Vol`, `Ch`) or ordinary English words unless the engine genuinely mangled them (e.g., `"Inc"` -> `/ˈɪŋk/` is already standard; do NOT change it to `/ɪnˈk/`).
 - Ignore minor transcription nuances (e.g., `/ɪ/` vs `/ə/`, `/ɔ/` vs `/ɑ/`, `/ɜɹ/` vs `/ɚ/`, missing length mark `ː`, or stress mark placement on 1-syllable words).
 - If a term is already acceptable, OMIT IT from the JSON array completely (never include entries saying "skipping" or "acceptable").
 - For CamelCase / squashed identifiers, use `"type": "respell"` with plain spaced English words.

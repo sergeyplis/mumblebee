@@ -143,9 +143,130 @@ def _is_standalone_heading_or_attrib(para: str) -> bool:
 
 _PronunciationTable = Mapping[str, str | Mapping[str, str]]
 _INLINE_FEATURE = re.compile(r"\[[^\[\]\n]+\]\((?P<feature>[^)\n]*)\)")
-_SENTENCE_SPAN = re.compile(r"\S.*?(?:(?<=[.!?])(?=\s)|$)", re.DOTALL)
+_SENTENCE_END_RE = re.compile(r"""[.!?…]+["'\u201d\u2019)\]]*(?=\s|$)""")
+_NON_BREAKING_ABBREVS = frozenset({
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "no",
+    "fig", "figs", "vol", "ch", "sec", "cf", "p", "pp", "al", "e.g", "i.e",
+    "u.s", "u.k", "inc", "ltd", "co", "corp",
+})
+_CLAUSE_BREAK_RES = (
+    re.compile(r"[;:]+[\"'\u201d\u2019)\]]*(?=\s)"),
+    re.compile(r"[\u2014\u2013]+(?=\s|\S)"),
+    re.compile(r",[\"'\u201d\u2019)\]]*(?=\s)"),
+)
 _WORD_SPAN = re.compile(r"\S+")
 _MISAKI_PHONE_ALIASES = str.maketrans({"ɾ": "T", "ʔ": "t"})
+
+
+def _iter_sentence_spans(masked: str) -> list[tuple[int, int]]:
+    """Split text on sentence endings including closing quotes/parens while skipping abbreviations."""
+    spans: list[tuple[int, int]] = []
+    n = len(masked)
+    start = 0
+    for m in _SENTENCE_END_RE.finditer(masked):
+        end = m.end()
+        if end < n:
+            token_before = masked[start : m.start()].rsplit(None, 1)
+            last_word = token_before[-1] if token_before else ""
+            # Check abbreviation (e.g. 'Dr.', 'e.g.', 'U.S.') or single uppercase initial ('A.')
+            raw_tok = masked[m.start() - len(last_word) : m.start() + 1] if m.group(0).startswith(".") else ""
+            bare = last_word.strip("(\"'“‘")
+            if m.group(0) == "." and (
+                bare.lower() in _NON_BREAKING_ABBREVS
+                or f"{bare.lower()}." in _NON_BREAKING_ABBREVS
+                or (len(bare) == 1 and bare.isupper())
+                or raw_tok.lower().rstrip(".") in _NON_BREAKING_ABBREVS
+            ):
+                continue
+        seg = masked[start:end].strip()
+        if seg:
+            s_off = masked.index(seg[0], start, end)
+            e_off = start + len(masked[start:end].rstrip())
+            spans.append((s_off, e_off))
+        start = end
+    if start < n:
+        rem = masked[start:].strip()
+        if rem:
+            s_off = masked.index(rem[0], start, n)
+            e_off = start + len(masked[start:].rstrip())
+            spans.append((s_off, e_off))
+    return spans
+
+
+def _split_clause_spans(masked: str, start: int, end: int, max_chars: int) -> list[tuple[int, int]]:
+    """Recursively split an oversized sentence on clause boundaries before falling back to words."""
+    if end - start <= max_chars:
+        return [(start, end)]
+    sub = masked[start:end]
+    for rx in _CLAUSE_BREAK_RES:
+        breaks = [start + m.end() for m in rx.finditer(sub)]
+        if not breaks:
+            continue
+        pieces: list[tuple[int, int]] = []
+        cur_s = start
+        for b in breaks:
+            if b > cur_s:
+                pieces.append((cur_s, b))
+            cur_s = b
+        if cur_s < end:
+            pieces.append((cur_s, end))
+        if len(pieces) > 1:
+            packed: list[tuple[int, int]] = []
+            ps, pe = pieces[0]
+            for ns, ne in pieces[1:]:
+                if ne - ps <= max_chars:
+                    pe = ne
+                else:
+                    packed.extend(_split_clause_spans(masked, ps, pe, max_chars))
+                    ps, pe = ns, ne
+            packed.extend(_split_clause_spans(masked, ps, pe, max_chars))
+            return packed
+    return [m.span() for m in _WORD_SPAN.finditer(masked, start, end)]
+
+
+def trim_chunk_silence(
+    wav: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    rms_threshold: float = 0.002,
+    pad_ms: float = 40.0,
+) -> np.ndarray:
+    """Trim Kokoro's flat leading/trailing digital silence (~310ms lead + ~500ms trail per chunk)."""
+    if wav.size == 0:
+        return wav
+    win = max(1, int(sample_rate * 0.01))  # 10ms RMS window
+    n_win = wav.size // win
+    if n_win < 4:
+        return wav
+    rms = np.sqrt(np.mean(wav[: n_win * win].reshape(n_win, win) ** 2, axis=1))
+    active = np.where(rms > rms_threshold)[0]
+    if active.size == 0:
+        return wav[:0]
+    pad = int(round(sample_rate * pad_ms / 1000.0))
+    start = max(0, int(active[0]) * win - pad)
+    end = min(wav.size, int(active[-1] + 1) * win + pad)
+    if start == 0 and end == wav.size:
+        return wav
+    out = wav[start:end].copy()
+    fade = min(int(round(sample_rate * 0.005)), out.size // 4)
+    if fade > 0:
+        if start > 0:
+            out[:fade] *= np.linspace(0.0, 1.0, fade, dtype=out.dtype)
+        if end < wav.size:
+            out[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=out.dtype)
+    return out
+
+
+def _intra_paragraph_pause(phonemes: str) -> float:
+    """Choose a natural micro-pause when a single paragraph spans multiple Kokoro chunks."""
+    s = phonemes.rstrip().rstrip("\"'”’)]")
+    if not s:
+        return 0.0
+    last = s[-1]
+    if last in ".!?…":
+        return 0.28
+    if last in ",;:—–":
+        return 0.10
+    return 0.0
 
 
 def _normalize_pron_entry(val) -> dict[str, str] | None:
@@ -254,18 +375,22 @@ def split_long_paragraph(
     chunks = []
     current = ""
 
-    for sentence in _SENTENCE_SPAN.finditer(masked):
-        start, end = sentence.span()
-        pieces = (sentence,) if end - start <= max_chars else _WORD_SPAN.finditer(masked, start, end)
-        for span in pieces:
-            piece = paragraph[span.start() : span.end()].strip()
+    for start, end in _iter_sentence_spans(masked):
+        if current and end - start > max_chars:
+            chunks.append(current)
+            current = ""
+        pieces = _split_clause_spans(masked, start, end, max_chars)
+        for p_start, p_end in pieces:
+            piece = paragraph[p_start:p_end].strip()
+            if not piece:
+                continue
             candidate = f"{current} {piece}".strip()
             if current and len(candidate) > max_chars:
                 chunks.append(current)
                 current = piece
             else:
                 current = candidate
-            if len(piece) > max_chars and "\0" in span[0]:
+            if len(piece) > max_chars and "\0" in masked[p_start:p_end]:
                 # A single override can exceed the soft character limit.
                 chunks.append(current)
                 current = ""
@@ -289,8 +414,13 @@ def build_narration_segments(
     heading_pause: float = 0.7,
     paragraph_pause: float = 0.45,
     pronunciations: _PronunciationTable | _PronunciationOverrides | None = None,
+    max_chunk_chars: int | None = MAX_CHUNK_CHARS,
 ) -> list[tuple[str, float]]:
-    """Return [(chunk_text, trailing_pause_seconds), ...] preserving chapter, heading, and paragraph beats."""
+    """Return [(chunk_text, trailing_pause_seconds), ...] preserving chapter, heading, and paragraph beats.
+
+    Pass ``max_chunk_chars=None`` to keep whole paragraphs intact for phoneme-aware splitting
+    inside Misaki G2P (preserving full spaCy POS context and clause boundaries).
+    """
     if not isinstance(pronunciations, _PronunciationOverrides):
         pronunciations = _PronunciationOverrides(
             DEFAULT_PRONUNCIATIONS if pronunciations is None else pronunciations
@@ -305,7 +435,11 @@ def build_narration_segments(
         is_last_para = p_idx == len(raw_paragraphs) - 1
         is_heading = _is_standalone_heading_or_attrib(para)
         spoken_para = _ensure_spoken_stop(para) if is_heading else para
-        sub_chunks = split_long_paragraph(spoken_para, protected=pronunciations.pattern)
+        sub_chunks = (
+            [spoken_para]
+            if max_chunk_chars is None
+            else split_long_paragraph(spoken_para, max_chars=max_chunk_chars, protected=pronunciations.pattern)
+        )
         pause = 0.0 if is_last_para else (max(0.0, heading_pause) if is_heading else max(0.0, paragraph_pause))
         for c_idx, chunk in enumerate(sub_chunks):
             segments.append((pronunciations.apply(chunk), pause if c_idx == len(sub_chunks) - 1 else 0.0))
@@ -787,6 +921,7 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
             heading_pause=args.heading_pause,
             paragraph_pause=args.paragraph_pause,
             pronunciations=pronunciations,
+            max_chunk_chars=None,
         )
         phonemes_list: list[str] = []
         pauses_list: list[float] = []
@@ -794,7 +929,10 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
             sub_ps = _phonemize_checked(engine, chunk_text, check_overrides=check_overrides)
             for s_idx, ps in enumerate(sub_ps):
                 phonemes_list.append(ps)
-                pauses_list.append(pause_after if s_idx == len(sub_ps) - 1 else 0.0)
+                if s_idx == len(sub_ps) - 1:
+                    pauses_list.append(pause_after)
+                else:
+                    pauses_list.append(_intra_paragraph_pause(ps))
         return phonemes_list, pauses_list
 
     enc_workers = min(8, max(2, physical_cpu_count()))
@@ -819,12 +957,12 @@ def convert_book(input_path: Path, args, multiple_inputs: bool, engine: FastKoko
                     continue
 
                 short_label = part_title if len(part_title) <= 28 else part_title[:25] + "..."
-                waves = engine.synthesize_phonemes(
+                waves = [trim_chunk_silence(w) for w in engine.synthesize_phonemes(
                     phonemes_list,
                     model_speed=args.model_speed,
                     desc=f"[{part_idx}/{part_total}] {short_label}",
                     show_progress=not args.no_progress,
-                )
+                )]
                 total_audio_s += (
                     sum(len(w) for w in waves) / SAMPLE_RATE
                     + sum(pauses_list)

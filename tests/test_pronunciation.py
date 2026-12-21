@@ -192,6 +192,11 @@ class TestPronunciationAudit(unittest.TestCase):
             "Darwin's work didn't fail customers' read-write tests.",
         )
         self.assertEqual(normalize_for_misaki("\u2018dogs\u2019"), "\u2018dogs\u2019")
+        self.assertEqual(
+            normalize_for_misaki("AT&T raised $10M and $2.5B in 1952\u20131956 (pp. 12\u201315, Vol. 2, Ch. 3, 5\u201310%)."),
+            "ay tee and tee raised 10 million dollars and 2.5 billion dollars in 1952 to 1956 (pages 12 to 15, Volume 2, Chapter 3, 5 to 10%).",
+        )
+        self.assertEqual(normalize_for_misaki("read-write and 14-inch"), "read-write and 14-inch")
         segments = build_narration_segments(
             "Darwin\u2019s finches didn\u2019t vanish.",
             chapter_title="Darwin\u2019s Chapter",
