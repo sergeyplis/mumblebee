@@ -239,6 +239,40 @@ class TestPronunciationAudit(unittest.TestCase):
         self.assertEqual(by_term.get("record"), "ambiguous")
         self.assertEqual(by_term.get("VR"), "non_gold")
 
+    def test_stress_relocation_known_camel_and_malformed_llm_ipa(self):
+        # Word-initial onset cluster moves as a unit; mid-word moves at most one onset consonant.
+        self.assertEqual(kokoro_ipa_to_standard("dˌipmˈInd"), "ˌdipˈmaɪnd")
+        self.assertEqual(kokoro_ipa_to_standard("kˈɔɹbɪtdˈAviz"), "ˈkɔɹbɪtˈdeɪviz")
+        self.assertEqual(kokoro_ipa_to_standard("sˈupəɹtˌʌkskˈɑɹt"), "ˈsupəɹˌtʌksˈkɑɹt")
+        self.assertEqual(kokoro_ipa_to_standard("stɹˈɪks"), "ˈstɹɪks")
+
+        vocab = set(BUILTIN_KOKORO_VOCAB)
+        cand_map = {
+            "DeepMind": {"kokoro_ipa": "dˌipmˈInd"},
+            "Kalai": {"kokoro_ipa": "kˈælI"},
+            "Orseau": {"kokoro_ipa": "ˈɔɹsO"},
+            "Dayan": {"kokoro_ipa": "dˈAən"},
+        }
+        raw = [
+            {"term": "DeepMind", "type": "ipa", "fix": "ˌdiˈpmɑɪnd", "reason": "Bogus ɑɪ no-op"},
+            {"term": "Kalai", "type": "ipa", "fix": "ˈkɑˈlI", "reason": "Double primary stress"},
+            {"term": "Orseau", "type": "ipa", "fix": "ɔˈssO", "reason": "Geminate onset"},
+            {"term": "Dayan", "type": "ipa", "fix": "ˈdAjən", "reason": "Missing palatal glide"},
+        ]
+        out = filter_and_validate_fixes(raw, cand_map, vocab)
+        self.assertEqual(list(out.keys()), ["Dayan"])
+
+        class _Pipe:
+            g2p = types.SimpleNamespace(lexicon=types.SimpleNamespace(golds={"is": "ɪz"}))
+
+            def __call__(self, text, **kwargs):
+                return [(None, "tɛst", None)]
+
+        cands = extract_candidates("DeepMind is here. DeepMind\u2019s team is here.", _Pipe(), max_candidates=20)
+        terms = {c["term"] for c in cands}
+        self.assertNotIn("DeepMind", terms)
+        self.assertNotIn("DeepMind\u2019s", terms)
+
 
 if __name__ == "__main__":
     unittest.main()

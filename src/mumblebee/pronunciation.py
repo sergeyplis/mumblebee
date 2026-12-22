@@ -111,7 +111,10 @@ _SKIP_REASON_RE = re.compile(
 
 def kokoro_ipa_to_standard(k_ipa: str) -> str:
     """Convert Kokoro/misaki shorthand IPA into standard IPA so LLMs read it accurately."""
-    s = re.sub(r"([bcdfghjklmnpqrstvwxyzʧʤʃʒθðŋɹɡT]+)([ˈˌ])", r"\2\1", k_ipa)
+    # Move full onset cluster before stress mark only at word start; mid-word, move at most
+    # one onset consonant so compound/coda clusters (e.g. dˌipmˈInd, kˈɔɹbɪtdˈAviz) aren't split badly.
+    s = re.sub(r"(?:(?<=^)|(?<=\s))([bcdfghjklmnpqrstvwxyzʧʤʃʒθðŋɹɡT]+)([ˈˌ])", r"\2\1", k_ipa)
+    s = re.sub(r"([bcdfghjklmnpqrstvwxyzʧʤʃʒθðŋɹɡT])([ˈˌ])", r"\2\1", s)
     for old, new in (
         ("A", "eɪ"),
         ("I", "aɪ"),
@@ -137,6 +140,7 @@ def standard_ipa_to_kokoro(ipa: str, vocab: set[str] | None = None) -> tuple[str
         ("dʒ", "ʤ"),
         ("eɪ", "A"),
         ("aɪ", "I"),
+        ("ɑɪ", "I"),
         ("oʊ", "O"),
         ("əʊ", "Q"),
         ("aʊ", "W"),
@@ -270,6 +274,8 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
         if w in cand_scores:
             continue
         word = w.replace("’", "'")
+        if re.sub(r"'s$", "", word) in _KNOWN_CAMEL_OK:
+            continue
         entry = golds.get(word, golds.get(word.lower()))
         if _is_genuinely_ambiguous(entry):
             cand_scores[w] = ("ambiguous", cnt)
@@ -374,6 +380,9 @@ def _contextual_phones(g2p, snippet: str, start: int, term: str) -> str | None:
     return "".join((token.phonemes or "") + token.whitespace for token in matched).strip()
 
 
+_BAD_GEMINATE_ONSET_RE = re.compile(r"[ˈˌ]([bcdfghjklmnpqrstvwxyzʧʤʃʒθðŋɹɡT])\1")
+
+
 def filter_and_validate_fixes(
     raw_fixes: list[dict],
     cand_map: dict[str, dict],
@@ -396,6 +405,10 @@ def filter_and_validate_fixes(
         if ftype == "ipa":
             norm_ipa, missing = standard_ipa_to_kokoro(fix, vocab)
             if missing or not norm_ipa:
+                continue
+            if any(part.count("ˈ") > 1 for part in norm_ipa.split()):
+                continue
+            if _BAD_GEMINATE_ONSET_RE.search(norm_ipa):
                 continue
             old_stress = _syllable_stresses(old_ipa)
             if phonetic_skeleton(norm_ipa) == phonetic_skeleton(old_ipa) and (
@@ -490,7 +503,7 @@ STRICT RULES:
 - Ignore minor transcription nuances (e.g., `/ɪ/` vs `/ə/`, `/ɔ/` vs `/ɑ/`, `/ɜɹ/` vs `/ɚ/`, missing length mark `ː`, or stress mark placement on 1-syllable words).
 - If a term is already acceptable, OMIT IT from the JSON array completely (never include entries saying "skipping" or "acceptable").
 - For CamelCase / squashed identifiers, use `"type": "respell"` with plain spaced English words.
-- For pronunciation fixes, use `"type": "ipa"` with clean standard American English IPA.
+- For pronunciation fixes, use `"type": "ipa"` with clean standard American English IPA (at most one primary stress `ˈ` per word; use `ˌ` for secondary stress).
 - Return ONLY a JSON array (empty `[]` if everything in the batch sounds fine):
 [{"term": "...", "type": "ipa"|"respell", "fix": "...", "reason": "short 5-10 word explanation"}]"""
 
