@@ -273,6 +273,24 @@ class TestPronunciationAudit(unittest.TestCase):
         self.assertNotIn("DeepMind", terms)
         self.assertNotIn("DeepMind\u2019s", terms)
 
+    def test_scientific_formulas_normalized_and_alnum_candidates_extracted(self):
+        self.assertEqual(
+            normalize_for_misaki("CO2, CO\u2082's, NO2, SO2, H2O, H\u2082O, N2O, SiO2, and PM2.5."),
+            "C O 2, C O 2's, N O 2, S O 2, H 2 O, H 2 O, N 2 O, S I O 2, and P M 2.5.",
+        )
+
+        class _Pipe:
+            g2p = types.SimpleNamespace(lexicon=types.SimpleNamespace(golds={"and": "ænd"}))
+
+            def __call__(self, text, **kwargs):
+                return [(None, "tɛst", None)]
+
+        cands = extract_candidates("CO2 emissions and Fe2O3 and Fe2O3 and CH\u2084.", _Pipe(), max_candidates=20)
+        terms = {c["term"] for c in cands}
+        self.assertNotIn("CO2", terms)
+        self.assertIn("Fe2O3", terms)
+        self.assertIn("CH\u2084", terms)
+
 
 if __name__ == "__main__":
     unittest.main()
