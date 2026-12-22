@@ -42,6 +42,16 @@ _AMP_ACRONYMS = (
     (re.compile(r"\bAT&T\b"), "eh tee and tee"),
     (re.compile(r"\bS&P\b"), "S and P"),
 )
+_SCI_FORMULAS = (
+    (re.compile(r"\bCO[2\u2082](?!\w)"), "C O 2"),
+    (re.compile(r"\bNO[2\u2082](?!\w)"), "N O 2"),
+    (re.compile(r"\bSO[2\u2082](?!\w)"), "S O 2"),
+    (re.compile(r"\bH[2\u2082]O(?!\w)"), "H 2 O"),
+    (re.compile(r"\bN[2\u2082]O(?!\w)"), "N 2 O"),
+    (re.compile(r"\bSiO[2\u2082](?!\w)"), "S I O 2"),
+    (re.compile(r"\bPM\s*2\.5(?!\d)"), "P M 2.5"),
+)
+_ALNUM_TERM_RE = re.compile(r"\b(?:[A-Z][A-Za-z]*[0-9\u2080-\u2089]+|[0-9]+[A-Z])[A-Za-z0-9\u2080-\u2089]*\b")
 
 
 def normalize_for_misaki(text: str) -> str:
@@ -69,6 +79,9 @@ def normalize_for_misaki(text: str) -> str:
         )
     if "&" in text:
         for rx, repl in _AMP_ACRONYMS:
+            text = rx.sub(repl, text)
+    if "2" in text or "\u2082" in text:
+        for rx, repl in _SCI_FORMULAS:
             text = rx.sub(repl, text)
     if "." in text:
         for rx, repl in _BOOK_ABBREV_NUMS:
@@ -286,6 +299,12 @@ def extract_candidates(text: str, pipe, max_candidates: int = 120) -> list[dict]
     # 3b. Repeated 2-letter ALL-CAPS OOV acronyms (e.g. VR, ML)
     for w, cnt in count_terms(re.finditer(r"\b[A-Z]{2}\b", body)).items():
         if w not in cand_scores and cnt >= 2 and w not in golds and w.lower() not in golds:
+            cand_scores[w] = ("non_gold", cnt)
+
+    # 3c. Alphanumeric formulas/acronyms invisible to _WORD (e.g. Fe2O3, B12, CH4)
+    for w, cnt in count_terms(_ALNUM_TERM_RE.finditer(body)).items():
+        has_subscript = any("\u2080" <= ch <= "\u2089" for ch in w)
+        if w not in cand_scores and (cnt >= 2 or has_subscript) and w not in golds and w.lower() not in golds:
             cand_scores[w] = ("non_gold", cnt)
 
     # 4. Repeated mid-sentence proper names & technical terms, even when present in golds.
